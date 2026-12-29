@@ -4,8 +4,9 @@ Watchlist charts for NSE stocks.
   All prices come from NSE.
   Live prices   NSE's public data server (mcp.nseindia.in), 1-3 minutes behind the market
   Past candles  NSE's official daily files (bhavcopy), adjusted here for splits and bonuses
-                using NSE's corporate-actions data. Kept in history.json.gz in the "app-data"
-                branch so the big download happens only once.
+                using NSE's corporate-actions data. Kept in the "history" folder of the "app-data"
+                branch, so the big download happens only once.
+  All downloading runs in background workers, so the pages open without waiting for NSE.
   Watchlist     watchlist.csv in this GitHub repo. The app reads it and writes it.
   Drawings      drawings.json in the "app-data" branch of the same repo, one entry per stock
 """
@@ -13,6 +14,8 @@ import base64
 import gzip
 import io
 import json
+import os
+import sys
 import threading
 import time
 import zipfile
@@ -34,8 +37,7 @@ COMBO = dict(ema_fast=21, ema_slow=55,                         # your Combo Osci
              atr_len=14, smooth=3)
 
 REFRESH_SECONDS = 60       # NSE updates its feed once a minute, so faster gains nothing
-HISTORY_DAYS = 760         # calendar days of past candles to keep (about 2 years)
-CHART_BARS = 520           # candles sent to the chart (about 2 years)
+HISTORY_YEARS = 10         # years of past candles
 FRESH = 3                  # a signal counts if it fired in the last 3 sessions
 PROFILE_BARS = 120         # sessions used for the volume-profile signal
 
@@ -67,6 +69,7 @@ BEAR = {
 }
 # ────────────────────────────────────────────────────────────────────────────────────
 
+APP_VERSION = 4
 IST = timezone(timedelta(hours=5, minutes=30))
 COLS = ["company_name", "nse_symbol", "bse_code", "list"]
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
@@ -127,17 +130,9 @@ def gh_read():
     return base64.b64decode(j["content"]).decode("utf-8-sig"), j["sha"]
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load_watchlist():
-    """Returns (table, problem). Always the latest copy from GitHub when connected."""
-    problem = ""
-    if GH_ON:
-        try:
-            return parse_watchlist(gh_read()[0]), ""
-        except Exception as e:
-            problem = f"Could not read the watchlist from GitHub ({type(e).__name__}). Showing the copy the app started with."
+def read_local():
     with open(LOCAL, encoding="utf-8-sig") as f:
-        return parse_watchlist(f.read()), problem
+        return parse_watchlist(f.read())
 
 
 def change_watchlist(edit, message):
@@ -147,7 +142,8 @@ def change_watchlist(edit, message):
         for _ in range(3):                       # retry if someone else saved in between
             try:
                 text, sha = gh_read()
-                body = edit(parse_watchlist(text)).to_csv(index=False)
+                table = edit(parse_watchlist(text))
+                body = table.to_csv(index=False)
                 r = _gh("PUT", json={"message": message, "sha": sha, "branch": GH_BRANCH,
                                      "content": base64.b64encode(body.encode()).decode()})
                 if r.status_code in (409, 422):
@@ -162,10 +158,11 @@ def change_watchlist(edit, message):
         else:
             err = err or "Not saved: the file kept changing. Try again."
     else:
-        with open(LOCAL, encoding="utf-8-sig") as f:
-            table = edit(parse_watchlist(f.read()))
+        table = edit(read_local())
         table.to_csv(LOCAL, index=False)
-    load_watchlist.clear()
+    if not err:
+        S.watch, S.watch_at = table.reset_index(drop=True), time.time()
+        S.wake.set()
     return err
 
 
@@ -218,15 +215,20 @@ class Drawings:
         return json.loads(base64.b64decode(j["content"]).decode()), j["sha"]
 
     def get(self, sym):
+        """This stock's drawings, or None while the saved ones are still loading."""
+        if not self.loaded and time.time() - self.tried > 30:
+            threading.Thread(target=self.preload, daemon=True).start()
+        return self.data.get(sym, []) if self.loaded or sym in self.data else None
+
+    def preload(self):
         with self.lock:
-            if not self.loaded and time.time() - self.tried > 30:
+            if not self.loaded:
                 self.tried = time.time()
                 try:
                     self.data = self._read()[0] | {s: self.data[s] for s in self.dirty}
                     self.loaded, self.error = True, ""
                 except Exception as e:
                     self.error = f"Saved drawings could not be loaded ({type(e).__name__}). Retrying."
-            return self.data.get(sym, [])
 
     def put(self, sym, items):
         with self.lock:
@@ -373,36 +375,17 @@ class NSE:
                 time.sleep(1.5)
 
 
-class Store:
-    """One shared copy of all market data, so every open tab uses the same downloads."""
-    def __init__(self):
-        self.lock = threading.RLock()
-        self.live, self.eod = NSE("live"), NSE("eod")
-        self.day = None
-        self.raw, self.acts, self.hist, self.failed = {}, {}, {}, {}
-        self.through, self.loaded, self.saved_through, self.saved_syms = None, False, None, set()
-        self.archive_off, self.acts_off, self.ex_today, self.hist_note = 0.0, 0.0, set(), ""
-        self.quotes, self.quotes_at, self.feed_time = {}, 0.0, ""
-        self.nse_pause, self.note = 0.0, ""
-        self.version, self.scan_key, self.scan = 0, None, None
-
-
-@st.cache_resource(show_spinner=False)
-def market():
-    return Store()
-
-
-S = market()
-
-
-# ═════════════════════════════ PAST CANDLES (NSE's daily files) ═════════════════════════════
+# ═════════════════════════════ MARKET DATA (all downloading happens in the background) ═════════════════════════════
 SERIES = ["EQ", "BE", "BZ", "SM", "ST", "SZ", "RR", "IV"]        # main board, trade-to-trade, SME, REIT, InvIT
-WEEKEND_SESSIONS = {date(2025, 2, 1), date(2026, 2, 1), date(2026, 11, 8)}   # Budget days and Diwali trading
-HIST_FILE = "history.json.gz"
+WEEKEND_SESSIONS = {date(2020, 2, 1), date(2025, 2, 1), date(2026, 2, 1), date(2016, 10, 30), date(2019, 10, 27),
+                    date(2020, 11, 14), date(2023, 11, 12), date(2024, 1, 20), date(2024, 3, 2), date(2024, 5, 18),
+                    date(2026, 11, 8)}                            # Budget days, Diwali trading, special sessions
+UNITS = ["Open", "High", "Low", "Close"]
+ROUND_SPLITS = np.array([1 / 20, 1 / 15, 1 / 10, 1 / 8, 1 / 6, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 3 / 5, 2 / 3, 3 / 4])
 
 
 class Blocked(Exception):
-    """NSE's file server is not answering."""
+    """One of NSE's servers is not answering."""
 
 
 def tidy(df):
@@ -411,13 +394,24 @@ def tidy(df):
     for c in ("Open", "High", "Low"):
         df[c] = df[c].where(df[c] > 0, df["Close"])
     df["Volume"] = df["Volume"].fillna(0)
-    df.index = pd.DatetimeIndex(pd.to_datetime(df.index)).normalize()
+    df.index = pd.DatetimeIndex(pd.to_datetime(df.index)).normalize().as_unit("s")
     return df[~df.index.duplicated(keep="last")].sort_index().astype(float)
+
+
+NEW_COLS = {"ISIN": "isin", "TckrSymb": "symbol", "SctySrs": "series", "OpnPric": "Open", "HghPric": "High",
+            "LwPric": "Low", "ClsPric": "Close", "TtlTradgVol": "Volume"}
+OLD_COLS = {"ISIN": "isin", "SYMBOL": "symbol", "SERIES": "series", "OPEN": "Open", "HIGH": "High", "LOW": "Low",
+            "CLOSE": "Close", "TOTTRDQTY": "Volume"}
 
 
 def read_day(d):
     """NSE's official end-of-day file for one date. None on a holiday."""
-    url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{d:%Y%m%d}_F_0000.csv.zip"
+    base = "https://nsearchives.nseindia.com/content"
+    if d >= date(2024, 7, 8):                    # NSE changed the file format on this date
+        url, cols = f"{base}/cm/BhavCopy_NSE_CM_0_0_0_{d:%Y%m%d}_F_0000.csv.zip", NEW_COLS
+    else:
+        mon = d.strftime("%b").upper()
+        url, cols = f"{base}/historical/EQUITIES/{d.year}/{mon}/cm{d:%d}{mon}{d.year}bhav.csv.zip", OLD_COLS
     for attempt in range(3):
         try:
             r = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*",
@@ -426,14 +420,15 @@ def read_day(d):
                 return None
             r.raise_for_status()
             z = zipfile.ZipFile(io.BytesIO(r.content))
-            t = pd.read_csv(z.open(z.namelist()[0]), usecols=["ISIN", "TckrSymb", "SctySrs", "OpnPric", "HghPric",
-                                                              "LwPric", "ClsPric", "TtlTradgVol"])
-            t.columns = [c.strip() for c in t.columns]
-            for c in ("ISIN", "TckrSymb", "SctySrs"):
+            t = pd.read_csv(z.open(z.namelist()[0]), skipinitialspace=True, usecols=lambda c: c.strip() in cols)
+            t = t.rename(columns=lambda c: cols[c.strip()])
+            for c in ("isin", "symbol", "series"):
                 t[c] = t[c].astype(str).str.strip()
-            t = t[t["SctySrs"].isin(SERIES)]
-            t = t.assign(rank=t["SctySrs"].map(SERIES.index)).sort_values("rank").drop_duplicates("TckrSymb")
-            return t.assign(date=pd.Timestamp(d))
+            t = t[t["series"].isin(SERIES)]
+            # the first nine characters of an ISIN stay the same when a company splits its shares or changes symbol
+            t["key"] = t["isin"].str[:9]
+            t["rank"] = t["series"].map(SERIES.index)
+            return t.sort_values("rank").drop_duplicates("key").assign(date=pd.Timestamp(d))
         except Exception as e:
             err = e
             time.sleep(1 + 2 * attempt)
@@ -441,357 +436,514 @@ def read_day(d):
 
 
 def trading_days(first, last):
-    n = (last - first).days
-    days = [first + timedelta(days=i) for i in range(n + 1)]
+    days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
     return [d for d in days if d.weekday() < 5 or d in WEEKEND_SESSIONS]
 
 
-def from_files(symbols, first, last, say):
-    """Candles for many stocks at once: one small NSE file per day."""
-    days = trading_days(first, last)[::-1]
-    names, isins, parts = set(symbols), {}, []
-
-    def keep(t):
-        if t is None:
-            return
-        t = t[t["TckrSymb"].isin(names) | t["ISIN"].isin(isins)].copy()
-        # a stock that changed its symbol is followed back through its ISIN
-        t["sym"] = [a if a in names else isins[b] for a, b in zip(t["TckrSymb"], t["ISIN"])]
-        parts.append(t)
-
-    done = 0
-    for d in days:                               # newest file first: it tells us today's ISINs
-        t = read_day(d)
-        done += 1
-        if t is not None:
-            isins = {b: a for a, b in zip(t["TckrSymb"], t["ISIN"]) if a in names}
-            keep(t)
-            break
-    with ThreadPoolExecutor(4) as ex:
-        for t in ex.map(read_day, days[done:]):
-            keep(t)
-            done += 1
-            say(done / len(days), f"Reading NSE's daily files: {done} of {len(days)}")
-    if not parts:
-        return {}
-    a = pd.concat(parts).rename(columns={"OpnPric": "Open", "HghPric": "High", "LwPric": "Low", "ClsPric": "Close",
-                                         "TtlTradgVol": "Volume"})
-    a["own"] = a["sym"] == a["TckrSymb"]         # if both the old and new symbol appear, trust the current one
-    a = a.sort_values("own")
-    return {s: tidy(g.set_index("date")) for s, g in a.groupby("sym")}
-
-
-def from_server(sym, months=24):
-    """Candles for one stock from NSE's data server, three months per request."""
-    rows, end = [], "today"
-    for left in range(months, 0, -3):
-        try:
-            d = S.eod.call("get_stock_history", symbol=sym, months=min(3, left), endDate=end)
-        except LookupError:                      # not on NSE, or before it was listed
-            break
-        rows += d.get("data") or []
-        end = d.get("next_end_date")
-        if not d.get("data") or not end:
-            break
-    if not rows:
-        return None
-    df = pd.DataFrame(rows).rename(columns=str.capitalize)
-    if "Series" in df:
-        df = df[df["Series"].fillna("EQ").isin(SERIES)]
-    df = tidy(df.set_index("Date"))
-    return df[df.index < pd.Timestamp(now().date())]
-
-
-def fetch_actions(symbols, say=lambda f, t: None):
-    """NSE's list of splits and bonuses for each stock."""
-    errors = []
-
-    def one(s):
-        if len(errors) >= 3:
-            return s, None
-        try:
-            got = S.eod.call("get_corporate_actions", symbol=s, fromDate="", toDate="").get("actions") or []
-        except LookupError:
-            got = []
-        except Exception as e:
-            errors.append(e)
-            return s, None
-        return s, [[a["exDate"], float(a["adjustmentFactor"])] for a in got
-                   if a.get("exDate") and 0 < float(a.get("adjustmentFactor") or 1) != 1]
-
-    today = now().strftime("%Y-%m-%d")
-    with ThreadPoolExecutor(3) as ex:
-        for i, (s, a) in enumerate(ex.map(one, symbols), 1):
-            if a is not None:
-                S.acts[s] = {"checked": today, "list": a}
-            say(i / len(symbols), f"Checking splits and bonuses: {i} of {len(symbols)}")
-
-
-def needs_actions(s):
-    """Ask NSE about splits once per stock, then again only after a sudden drop at the open."""
-    if s not in S.acts:
-        return True
-    df = S.raw[s]
-    gap = df["Open"] / df["Close"].shift()
-    new = gap[(df.index >= pd.Timestamp(S.acts[s]["checked"])) & ((gap < 0.955) | (gap > 1.5))]
-    return len(new) > 0 and S.acts[s]["checked"] < now().strftime("%Y-%m-%d")
-
-
-def adjust(s):
-    df, today = S.raw[s].copy(), pd.Timestamp(now().date())
-    for ex, f in S.acts.get(s, {}).get("list", []):
-        ex = pd.Timestamp(ex)
-        if ex <= today:
-            old = df.index < ex
-            df.loc[old, ["Open", "High", "Low", "Close"]] *= f
-            df.loc[old, "Volume"] /= f
-            if ex == today:
-                S.ex_today.add(s)
-    S.hist[s] = df
-
-
-def pack(raw_, acts, through):
-    raw = {s: {"d": [int(x) for x in d.index.strftime("%Y%m%d")], "v": d["Volume"].astype("int64").tolist(),
-               **{c[0].lower(): d[c].round(2).tolist() for c in ("Open", "High", "Low", "Close")}} for s, d in raw_.items()}
-    return gzip.compress(json.dumps({"through": str(through), "acts": acts, "raw": raw}, separators=(",", ":")).encode(), mtime=0)
-
-
-def unpack(blob):
-    j = json.loads(gzip.decompress(blob))
-    for s, x in j["raw"].items():
-        S.raw[s] = pd.DataFrame({"Open": x["o"], "High": x["h"], "Low": x["l"], "Close": x["c"], "Volume": x["v"]}, dtype=float,
-                                index=pd.DatetimeIndex(pd.to_datetime([str(d) for d in x["d"]], format="%Y%m%d")))
-    S.acts, S.through = j["acts"], date.fromisoformat(j["through"])
-    S.saved_through, S.saved_syms = S.through, set(S.raw)
-
-
-def load_saved():
-    try:
-        if GH_ON:
-            r = _gh("GET", f"contents/{HIST_FILE}", params={"ref": DRAW_BRANCH}, accept="application/vnd.github.raw+json", timeout=40)
-            if r.status_code == 404:
-                return
-            r.raise_for_status()
-            unpack(r.content)
-        else:
-            with open(HIST_FILE, "rb") as f:
-                unpack(f.read())
-    except FileNotFoundError:
-        pass
-    except Exception:
-        S.raw, S.acts, S.through = {}, {}, None      # unreadable: it is simply rebuilt
-
-
-def save_history():
-    """Runs in the background."""
-    with S.lock:
-        raw, acts, through = dict(S.raw), dict(S.acts), S.through
-    syms = set(raw)
-    try:
-        blob = pack(raw, acts, through)
-        if GH_ON:
-            for _ in range(3):
-                r = _gh("GET", "contents", params={"ref": DRAW_BRANCH})
-                if r.status_code == 404:
-                    make_data_branch()
-                    continue
-                r.raise_for_status()
-                sha = next((x["sha"] for x in r.json() if x["name"] == HIST_FILE), None)
-                r = _gh("PUT", f"contents/{HIST_FILE}", timeout=90, json={
-                    "message": f"Price history to {through}", "branch": DRAW_BRANCH,
-                    "content": base64.b64encode(blob).decode()} | ({"sha": sha} if sha else {}))
-                if r.status_code in (409, 422):
-                    continue
-                r.raise_for_status()
-                break
-            else:
-                raise ConnectionError
-        else:
-            with open(HIST_FILE, "wb") as f:
-                f.write(blob)
-        S.saved_through, S.saved_syms = through, syms
-    except Exception as e:
-        S.hist_note = f"Price history could not be saved to GitHub ({type(e).__name__}), so the next restart will download it again."
-
-
-def ensure_history(symbols, progress=None):
-    """Make sure past candles are loaded, up to the last closed session."""
-    say = progress or (lambda f, t: None)
-    say_ = lambda f, t: say(min(0.99, max(0.0, f)), t)
-    with S.lock:
-        today = now().date()
-        yesterday, start = today - timedelta(days=1), today - timedelta(days=HISTORY_DAYS)
-        if S.day != today:
-            S.day, S.failed, S.ex_today, S.quotes_at = today, {}, set(), 0
-            S.hist = {}
-        if not S.loaded:
-            say_(0, "Opening saved price history")
-            load_saved()
-            S.loaded = True
-        touched, note = set(), ""
-
-        # 1. bring stocks we already have up to date
-        if S.raw and S.through and S.through < yesterday and time.time() > S.archive_off:
-            have = list(S.raw)
-            try:
-                got = from_files(have, S.through + timedelta(days=1), yesterday, say_)
-                for s, d in got.items():
-                    S.raw[s] = tidy(pd.concat([S.raw[s], d]))
-                S.through = yesterday
-                touched |= set(got)
-            except Blocked:
-                S.archive_off = time.time() + 1800
-                errors = 0
-                for i, s in enumerate(have):
-                    say_(i / len(have), f"Updating {i} of {len(have)} from NSE's data server")
-                    try:
-                        d = from_server(s, 3)
-                    except Exception:
-                        errors += 1
-                        if errors >= 3:
-                            break
-                        continue
-                    if d is not None:
-                        S.raw[s] = tidy(pd.concat([S.raw[s], d]))
-                        touched.add(s)
-                if errors < 3:
-                    S.through = yesterday
-                else:
-                    note = "NSE did not send the latest closed sessions. Older candles are shown; retrying in 30 minutes."
-
-        # 2. stocks we do not have yet
-        need = [s for s in symbols if s not in S.raw and time.time() - S.failed.get(s, 0) > 900]
-        got = {}
-        if len(need) > 15 and time.time() > S.archive_off:
-            try:
-                got = from_files(need, start, yesterday, say_)
-                S.through = S.through or yesterday
-                for s in need:
-                    if s not in got:
-                        S.failed[s] = time.time() + 80000      # not in NSE's files at all: do not ask again today
-            except Blocked:
-                S.archive_off = time.time() + 1800
-        errors = 0
-        todo = [s for s in need if s not in got and time.time() - S.failed.get(s, 0) > 900]
-        for i, s in enumerate(todo):
-            say_(i / len(todo), f"Loading {s} from NSE: {i + 1} of {len(todo)}")
-            d = None
-            if errors < 3:
-                try:
-                    d = from_server(s)
-                except Exception:
-                    errors += 1
-            if d is not None and len(d):
-                got[s] = d
-            else:
-                S.failed[s] = time.time()
-        if errors >= 3:
-            note = "NSE's servers stopped answering part-way. The missing stocks will be retried in 15 minutes."
-        if got:
-            S.raw |= got
-            S.through = S.through or yesterday
-            touched |= set(got)
-
-        # 3. splits and bonuses
-        for s in touched:
-            S.raw[s] = S.raw[s][S.raw[s].index >= pd.Timestamp(start)]
-        ask = [s for s in S.raw if (s in touched or s not in S.acts) and needs_actions(s)] if time.time() > S.acts_off else []
-        if ask:
-            fetch_actions(ask, say_)
-            if any(s not in S.acts for s in ask):
-                S.acts_off = time.time() + 900
-                note += " Some stocks could not be checked for splits and bonuses yet."
-        for s in list(S.raw):
-            if s in touched or s in ask or s not in S.hist:
-                adjust(s)
-        if touched or note:
-            S.hist_note = note.strip()
-        if touched or ask:
-            S.quotes_at = 0
-            S.version += 1
-            # saved weekly, or when stocks are added, to keep the repo small
-            if S.through and (set(S.raw) - S.saved_syms or not S.saved_through or (S.through - S.saved_through).days >= 7):
-                threading.Thread(target=save_history, daemon=True).start()
-
-
-# ═════════════════════════════ LIVE PRICES ═════════════════════════════
-def _nse_row(x):
+def nse_row(x):
     return dict(o=x.get("openPrice"), h=x.get("highPrice"), l=x.get("lowPrice"), c=x.get("lastTradedPrice"),
                 v=x.get("volume"), prev=x.get("preClosePrice"), date=str(x.get("latestTimestamp", ""))[:10],
                 time=str(x.get("latestTimestamp", ""))[11:16])
 
 
-def nse_quotes(symbols):
-    """NSE returns up to 500 stocks per call, filtered by first letter: ~25 calls for the lot."""
-    want, out, errors = set(symbols), {}, []
+class Market:
+    """One shared copy of all market data. Two background workers fill it; pages only ever read from it."""
 
-    def letter(p):
-        if len(errors) >= 2:                          # server is struggling, stop asking
-            return []
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.live, self.eod = NSE("live"), NSE("eod")
+        self.raw, self.hist, self.acts, self.keys = {}, {}, {}, {}
+        self.oldest = self.through = self.day = None
+        self.added, self.ex_today, self.failed, self.wanted = set(), set(), {}, []
+        self.quotes, self.quotes_at, self.feed_time = {}, 0.0, ""
+        self.watch, self.watch_note, self.watch_at, self.names = read_local(), "", 0.0, {}
+        self.scan, self.scan_key, self.version = None, None, 0
+        self.progress, self.note, self.hist_note, self.ready = (0.0, "Starting"), "", "", False
+        self.dirty, self.saved_through, self.shas = set(), None, None
+        self.seen, self.wake = time.time(), threading.Event()
+        self.urgent = self.started = False
+
+    def start(self):
+        with self.lock:
+            if self.started:
+                return
+            self.started = True
+        sys._watchlist_market = self              # a newer copy of the app retires the older workers
+        for job in (self._history_worker, self._live_worker):
+            threading.Thread(target=job, daemon=True).start()
+
+    def alive(self):
+        return getattr(sys, "_watchlist_market", None) is self
+
+    # ── what pages call: none of these touch the network ──
+    def want(self, sym):
+        """Ask for a stock that is not loaded yet."""
+        if sym and sym not in self.raw and sym not in self.wanted and time.time() - self.failed.get(sym, 0) > 600:
+            self.wanted.append(sym)
+            self.wake.set()
+
+    def symbols(self):
+        return self.watch["nse_symbol"].tolist()
+
+    # ── worker 1: past candles ──
+    def _history_worker(self):
         try:
-            return S.live.call("cm_get_equity_stocks", limit=500, symbolFilter=p).get("stocks") or []
+            self._load_saved()
         except Exception as e:
-            errors.append(e)
-            return []
+            self.hist_note = f"The saved price history could not be opened ({type(e).__name__}); downloading it again."
+        threading.Thread(target=self._load_names, daemon=True).start()
+        while self.alive():
+            try:
+                busy = self._history_step()
+                self.hist_note = ""
+            except Blocked:
+                busy = False
+                self.hist_note = "NSE's servers stopped sending past prices. Trying again every few minutes."
+            except Exception as e:
+                busy = False
+                self.hist_note = f"Problem while updating past prices ({type(e).__name__}). Trying again every few minutes."
+            if not busy:
+                self.progress = None
+                for _ in range(60 if not self.hist_note else 180):
+                    if not self.alive():
+                        return
+                    time.sleep(1)
 
-    S.live.start()
-    with ThreadPoolExecutor(3) as ex:
-        for rows in ex.map(letter, sorted({s[0] for s in want})):
-            for x in rows:
-                if x["symbol"] in want and x.get("lastTradedPrice"):
-                    out[x["symbol"]] = _nse_row(x)
-    if errors and len(out) < len(want) / 2:
-        raise errors[0]
-    if errors:
-        return out
-    # REITs, SME stocks and anything past the 500 cap
-    for s in sorted(want - set(out))[:25]:
+    def _history_step(self):
+        """Does the most useful missing piece of work. Returns False when everything is complete."""
+        today = now().date()
+        yesterday, target = today - timedelta(days=1), date(today.year - HISTORY_YEARS, 1, 1)
+        if self.day != today:
+            self.day, self.failed, self.ex_today = today, {}, set()
+            self._adjust(list(self.raw))
+        if not self.raw:                                             # first start ever
+            first = today - timedelta(days=400)
+            self._download(self.symbols(), first, yesterday, "Getting the last year from NSE")
+            self.oldest, self.through = first, yesterday
+            self.dirty.add(yesterday.year)
+            return True
+        self.ready = True
+        if self.through < yesterday:                                 # sessions since the last visit
+            start = self.through + timedelta(days=1)
+            self._download(list(self.raw), start, yesterday, "Adding the latest sessions")
+            self.through = yesterday
+            self.dirty |= {start.year, yesterday.year} | ({"added"} if self.added else set())
+            return True
+        ask = [s for s in self.raw if self._needs_actions(s)]
+        if ask:
+            self._fetch_actions(ask)
+            return True
+        for s in self.symbols():
+            self.want(s)
+        if self.oldest > target:                                     # go further back, one calendar year at a time
+            last = self.oldest - timedelta(days=1)
+            first = date(last.year, 1, 1)
+            bulk = [s for s in self.raw if s not in self.added]
+            self._download(bulk, first, last, f"Charts are ready. Adding older history: {last.year}")
+            self.oldest = first
+            self.dirty.add(first.year)
+            self._save()
+            return True
+        if self.dirty and (self.urgent or not self.saved_through or (self.through - self.saved_through).days >= 7):
+            self._save()                                             # weekly, to keep the repo small
+        return False
+
+    def _download(self, symbols, first, last, label):
+        """Official candles for many stocks between two dates."""
         try:
-            x = S.live.call("cm_get_stock_quote", symbol=s).get("stock") or {}
-            if x.get("lastTradedPrice"):
-                out[s] = _nse_row(x)
-        except LookupError:
-            pass
+            got = self._from_files(symbols, first, last, label)
+        except Blocked:                                              # file server down: use NSE's data server
+            got, errors = {}, 0
+            for i, s in enumerate(symbols):
+                self.progress = (i / len(symbols), f"{label}: {i} of {len(symbols)} stocks")
+                try:
+                    d = self._from_server(s, first, last)
+                except Exception:
+                    errors += 1
+                    if errors >= 3:
+                        raise Blocked("both servers")
+                    continue
+                if d is not None:
+                    got[s] = d
+            if not got and last - first > timedelta(days=30):
+                raise
+        self._merge(got)
+
+    def _from_files(self, symbols, first, last, label):
+        days, parts, found = trading_days(first, last)[::-1], [], 0
+        if not days:
+            return {}
+        missing = [s for s in symbols if s not in self.keys.values()]
+        if missing:                                                  # learn each company's ISIN from the newest file
+            d = self.through or last
+            for _ in range(8):
+                t = read_day(d) if d.weekday() < 5 else None
+                if t is not None:
+                    self.keys |= {k: s for k, s in zip(t["key"], t["symbol"]) if s in set(missing)}
+                    break
+                d -= timedelta(days=1)
+            for s in missing:
+                if s not in self.keys.values():
+                    self.failed[s] = time.time()
+        names, keys = set(symbols), self.keys
+        with ThreadPoolExecutor(6) as ex:
+            for i, t in enumerate(ex.map(read_day, days), 1):
+                if t is not None:
+                    found += 1
+                    t = t[t["key"].isin(keys)]
+                    parts.append(t.assign(sym=t["key"].map(keys)))
+                self.progress = (i / len(days), f"{label}: {i} of {len(days)} days")
+                if not self.alive():
+                    raise Blocked("retired")
+        if len(days) > 10 and found < 0.6 * len(days):               # "not found" for nearly everything is a refusal
+            raise Blocked("files missing")
+        if not parts:
+            return {}
+        a = pd.concat(parts)
+        a = a[a["sym"].isin(names)]
+        return {s: tidy(g.set_index("date")) for s, g in a.groupby("sym")}
+
+    def _from_server(self, sym, first, last):
+        """Candles for one stock from NSE's data server, three months per request (five years at most)."""
+        rows, end = [], last.isoformat()
+        while end and end >= first.isoformat():
+            try:
+                d = self.eod.call("get_stock_history", symbol=sym, months=3, endDate=end)
+            except LookupError:                                      # not on NSE, or before it was listed
+                break
+            rows += d.get("data") or []
+            end = d.get("next_end_date") if d.get("data") else None
+        if not rows:
+            return None
+        df = pd.DataFrame(rows).rename(columns=str.capitalize)
+        if "Series" in df:
+            df = df[df["Series"].fillna("EQ").isin(SERIES)]
+        df = tidy(df.set_index("Date"))
+        return df[(df.index >= pd.Timestamp(first)) & (df.index <= pd.Timestamp(last))]
+
+    def _merge(self, got):
+        with self.lock:
+            for s, d in got.items():
+                if len(d):
+                    self.raw[s] = tidy(pd.concat([self.raw[s], d])) if s in self.raw else d
+            self._adjust(list(got))
+            self.version += 1
+        self.wake.set()
+
+    # ── splits and bonuses ──
+    def _needs_actions(self, s):
+        a = self.acts.get(s)
+        if not a or "from" not in a:
+            return True
+        if a["checked"] >= now().strftime("%Y-%m-%d"):
+            return False
+        df = self.raw[s].tail(30)
+        gap = df["Open"] / df["Close"].shift()
+        return bool(((df.index >= pd.Timestamp(a["checked"])) & ((gap < 0.955) | (gap > 1.5))).any())
+
+    def _fetch_actions(self, symbols):
+        errors, today, start = [], now().strftime("%Y-%m-%d"), f"{now().year - HISTORY_YEARS}-01-01"
+
+        def one(s):
+            if len(errors) >= 3:
+                return s, None
+            try:
+                j = self.eod.call("get_corporate_actions", symbol=s, fromDate=start, toDate=today)
+            except LookupError:
+                j = {}
+            except Exception as e:
+                errors.append(e)
+                return s, None
+            rows = [[a["exDate"], float(a["adjustmentFactor"])] for a in j.get("actions") or []
+                    if a.get("exDate") and 0 < float(a.get("adjustmentFactor") or 1) != 1]
+            return s, {"checked": today, "from": str(j.get("from") or today)[:10], "list": rows}
+
+        with ThreadPoolExecutor(3) as ex:
+            for i, (s, a) in enumerate(ex.map(one, symbols), 1):
+                if a:
+                    self.acts[s] = a
+                if len(symbols) > 20:
+                    self.progress = (i / len(symbols), f"Checking splits and bonuses: {i} of {len(symbols)}")
+        with self.lock:
+            self._adjust(symbols)
+            self.version += 1
+        self.wake.set()
+        if errors:
+            raise Blocked("actions")
+
+    def _adjust(self, symbols):
+        today = pd.Timestamp(now().date())
+        for s in symbols:
+            df = self.raw.get(s)
+            if df is None or df.empty:
+                continue
+            a = self.acts.get(s) or {}
+            events = [(pd.Timestamp(d), f) for d, f in a.get("list", []) if pd.Timestamp(d) <= today]
+            # Before the period NSE's list covers, an overnight fall past the 20% circuit limit that
+            # matches a common split or bonus ratio is treated as one.
+            covered = pd.Timestamp(a.get("from") or today)
+            gap = (df["Open"] / df["Close"].shift())[df.index < covered]
+            for d, g in gap[gap < 0.77].items():
+                near = ROUND_SPLITS[np.abs(np.log(g / ROUND_SPLITS)).argmin()]
+                if abs(g / near - 1) < 0.07 and not any(abs((d - e).days) < 5 for e, _ in events):
+                    events.append((d, float(near)))
+            if events:
+                df = df.copy()
+                for d, f in events:
+                    old = df.index < d
+                    df.loc[old, UNITS] *= f
+                    df.loc[old, "Volume"] /= f
+                    if d == today:
+                        self.ex_today.add(s)
+            self.hist[s] = df
+
+    # ── saved copy in GitHub: one file per year, so old years are written only once ──
+    FOLDER = "history"
+
+    def _get(self, name):
+        if not GH_ON:
+            with open(f"{self.FOLDER}/{name}", "rb") as f:
+                return f.read()
+        r = _gh("GET", f"contents/{self.FOLDER}/{name}", params={"ref": DRAW_BRANCH}, accept="application/vnd.github.raw+json", timeout=40)
+        if r.status_code == 404:
+            raise FileNotFoundError(name)
+        r.raise_for_status()
+        return r.content
+
+    def _put(self, name, blob):
+        if not GH_ON:
+            os.makedirs(self.FOLDER, exist_ok=True)
+            with open(f"{self.FOLDER}/{name}", "wb") as f:
+                f.write(blob)
+            return
+        for _ in range(4):
+            if self.shas is None:
+                r = _gh("GET", f"contents/{self.FOLDER}", params={"ref": DRAW_BRANCH})
+                self.shas = {x["name"]: x["sha"] for x in r.json()} if r.status_code == 200 else {}
+            sha = self.shas.get(name)
+            r = _gh("PUT", f"contents/{self.FOLDER}/{name}", timeout=90, json={
+                "message": f"Price history: {name}", "branch": DRAW_BRANCH,
+                "content": base64.b64encode(blob).decode()} | ({"sha": sha} if sha else {}))
+            if r.status_code == 404:
+                make_data_branch()
+            elif r.status_code in (409, 422):
+                self.shas = None
+                time.sleep(1)
+            else:
+                r.raise_for_status()
+                self.shas[name] = r.json()["content"]["sha"]
+                return
+        raise ConnectionError(name)
+
+    @staticmethod
+    def _pack(frames):
+        a = pd.concat([d.assign(sym=s) for s, d in frames.items() if len(d)])
+        names = sorted(frames)
+        out = io.BytesIO()
+        np.savez_compressed(out, names=np.array(names), sym=a["sym"].map({s: i for i, s in enumerate(names)}).to_numpy("int16"),
+                            date=a.index.strftime("%Y%m%d").to_numpy().astype("int32"), volume=a["Volume"].to_numpy("int64"),
+                            **{c.lower(): (a[c] * 100).round().to_numpy("int64").astype("int32") for c in UNITS})
+        return out.getvalue()
+
+    @staticmethod
+    def _unpack(blob):
+        z = np.load(io.BytesIO(blob), allow_pickle=False)
+        a = pd.DataFrame({c: z[c.lower()] / 100 for c in UNITS} | {"Volume": z["volume"].astype(float), "sym": z["names"][z["sym"]]},
+                         index=pd.DatetimeIndex(pd.to_datetime(z["date"].astype(str), format="%Y%m%d")).as_unit("s"))
+        return a
+
+    def _save(self):
+        with self.lock:
+            raw, added = dict(self.raw), set(self.added)
+        done = max(self.oldest.year, self.through.year - HISTORY_YEARS) + (self.oldest != date(self.oldest.year, 1, 1))
+        try:
+            for y in sorted(self.dirty):
+                if y == "added":
+                    self._put("added.npz", self._pack({s: raw[s] for s in added if s in raw}))
+                elif y >= done or y == self.through.year:
+                    self._put(f"{y}.npz", self._pack({s: d[d.index.year == y] for s, d in raw.items() if s not in added}))
+            first = date(done, 1, 1)
+            if first <= self.through:
+                self._put("meta.json", json.dumps({
+                    "through": str(self.through), "oldest": str(first), "keys": self.keys, "acts": self.acts, "added": sorted(added),
+                    "files": [f"{y}.npz" for y in range(done, self.through.year + 1)] + (["added.npz"] if added else [])},
+                    separators=(",", ":")).encode())
+                self.saved_through, self.dirty, self.urgent = self.through, set(), False
+        except Exception as e:
+            self.note = f"Price history could not be saved to GitHub ({type(e).__name__}), so a restart will download it again."
+
+    def _load_saved(self):
+        self.progress = (0.02, "Opening saved prices")
+        D.preload()
+        try:
+            m = json.loads(self._get("meta.json"))
+        except FileNotFoundError:
+            return self._load_first_version()
+        with ThreadPoolExecutor(6) as ex:
+            a = pd.concat([self._unpack(b) for b in ex.map(self._get, m["files"])])
+        self.keys, self.acts, self.added = m["keys"], m["acts"], set(m["added"])
+        self._publish({s: tidy(g) for s, g in a.groupby("sym")}, m["oldest"], m["through"])
+        self.saved_through = self.through
+
+    def _load_first_version(self):
+        """Reuse the two years that the previous version of this app already downloaded."""
+        try:
+            if GH_ON:
+                r = _gh("GET", "contents/history.json.gz", params={"ref": DRAW_BRANCH}, accept="application/vnd.github.raw+json", timeout=40)
+                if r.status_code != 200:
+                    return
+                blob = r.content
+            else:
+                with open("history.json.gz", "rb") as f:
+                    blob = f.read()
+        except OSError:
+            return
+        j = json.loads(gzip.decompress(blob))
+        raw = {s: tidy(pd.DataFrame({"Open": x["o"], "High": x["h"], "Low": x["l"], "Close": x["c"], "Volume": x["v"]},
+                                    index=pd.to_datetime([str(d) for d in x["d"]], format="%Y%m%d"))) for s, x in j["raw"].items() if x["d"]}
+        if raw:
+            self.acts = {s: {"checked": a["checked"], "list": a["list"]} for s, a in j["acts"].items()}
+            oldest = min(d.index[0] for d in raw.values()).date()
+            self._publish(raw, str(oldest), j["through"])
+            self.dirty, self.urgent = set(range(oldest.year, self.through.year + 1)), True
+
+    def _publish(self, raw, oldest, through):
+        with self.lock:
+            self.raw = raw
+            self.oldest, self.through = date.fromisoformat(oldest), date.fromisoformat(through)
+            self.day = now().date()
+            self._adjust(list(raw))
+            self.version += 1
+            self.ready = True
+        self.wake.set()
+
+    def _load_names(self):
+        """Every company on NSE, for the search box."""
+        while self.alive() and not self.names:
+            try:
+                r = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+                r.raise_for_status()
+                t = pd.read_csv(io.StringIO(r.text))
+                self.names = dict(zip(t["SYMBOL"].str.strip(), t["NAME OF COMPANY"].str.strip()))
+            except Exception:
+                time.sleep(600)
+
+    # ── worker 2: live prices, the signal scan, and stocks opened from the search box ──
+    def _live_worker(self):
+        while self.alive():
+            try:
+                self._live_step()
+            except Exception as e:
+                self.note = f"Problem while updating live prices ({type(e).__name__}). Retrying."
+                time.sleep(5)
+            self.wake.wait(2)
+            self.wake.clear()
+
+    def _live_step(self):
+        if GH_ON and time.time() - self.watch_at > 60 and time.time() - self.seen < 600:
+            self.watch_at = time.time()
+            try:
+                t = parse_watchlist(gh_read()[0])
+                if not t.equals(self.watch):
+                    self.watch = t
+                    self.version += 1
+                self.watch_note = ""
+            except Exception as e:
+                self.watch_note = f"Could not read the watchlist from GitHub ({type(e).__name__}). Showing the last copy."
+        self._scan()
+        while self.wanted and self.ready:
+            self._load_one(self.wanted[0])
+            self.wanted.pop(0)
+        idle = time.time() - self.seen > 600                         # nobody has the app open
+        wait = REFRESH_SECONDS if market_open() else 900
+        if self.hist and not idle and time.time() - self.quotes_at > wait:
+            self._quotes()
+        self._scan()
+
+    def _load_one(self, s):
+        last, got = now().date() - timedelta(days=1), None
+        try:
+            a = last - timedelta(days=360)
+            got = self._from_server(s, a, last)
+            if got is None or got.empty:
+                self.failed[s] = time.time() + 6 * 3600              # NSE does not know it
+                return
+            self.added.add(s)
+            self._merge({s: got})
+            self._quotes([s])
+            self._fetch_actions([s])
+            older = self._from_server(s, last - timedelta(days=5 * 365), a - timedelta(days=1))
+            if older is not None:
+                self._merge({s: older})
+            if s in self.symbols():
+                self.dirty.add("added")
+                self.urgent = True
         except Exception:
-            break
-    return out
+            if got is None:
+                self.failed[s] = time.time()
+
+    def _quotes(self, only=None):
+        want = set(only or [s for s in self.symbols() if s in self.hist] + [s for s in self.added if s in self.hist])
+        out, errors = {}, []
+
+        def letter(p):
+            """NSE returns up to 500 stocks per call, filtered by first letter: about 25 calls for the lot."""
+            if len(errors) >= 2:
+                return []
+            try:
+                return self.live.call("cm_get_equity_stocks", limit=500, symbolFilter=p).get("stocks") or []
+            except Exception as e:
+                errors.append(e)
+                return []
+
+        if not only:
+            with ThreadPoolExecutor(5) as ex:
+                for rows in ex.map(letter, sorted({s[0] for s in want})):
+                    out |= {x["symbol"]: nse_row(x) for x in rows if x["symbol"] in want and x.get("lastTradedPrice")}
+        for s in sorted(want - set(out))[:25] if not errors else []:   # REITs, SME stocks, single lookups
+            try:
+                x = self.live.call("cm_get_stock_quote", symbol=s).get("stock") or {}
+                if x.get("lastTradedPrice"):
+                    out[s] = nse_row(x)
+            except LookupError:
+                pass
+            except Exception as e:
+                errors.append(e)
+                break
+        if out:
+            self.quotes = self.quotes | out
+            self.feed_time = max(f'{q["date"]} {q["time"]}' for q in self.quotes.values())
+            self.version += 1
+        if only:
+            return
+        self.note = "NSE's live server is not answering. Showing the last prices received and retrying." if errors else ""
+        self.quotes_at = time.time() if not errors else time.time() - REFRESH_SECONDS / 2
+        # a sudden drop at today's open can be a split or bonus: ask NSE before calling it a breakdown
+        today = now().strftime("%Y-%m-%d")
+        odd = [s for s, q in out.items() if q["o"] and q["date"] == today and s not in self.ex_today
+               and float(q["o"]) / self.hist[s]["Close"].iloc[-1] < 0.955 and (self.acts.get(s) or {}).get("live") != today][:20]
+        if odd:
+            try:
+                self._fetch_actions(odd)
+            finally:
+                for s in odd:
+                    if s in self.acts:
+                        self.acts[s]["live"] = today
+
+    def _scan(self):
+        key = (self.version, tuple(self.symbols()))
+        if self.hist and key != self.scan_key:
+            self.scan, self.scan_key = scan(self.symbols()), key
 
 
-def refresh_quotes(symbols):
-    age = time.time() - S.quotes_at
-    limit = REFRESH_SECONDS - 5 if market_open() else 900
-    if age < limit and all(s in S.quotes or s in S.hist for s in symbols):
-        return
-    if not S.lock.acquire(blocking=not S.quotes):     # someone else is already refreshing
-        return
-    try:
-        if time.time() - S.quotes_at < limit and S.quotes and not set(symbols) - set(S.quotes) - set(S.hist):
-            return
-        if time.time() < S.nse_pause:
-            return
-        ask = [s for s in symbols if s in S.hist]
-        try:
-            got, S.note = nse_quotes(ask), ""
-        except Exception as e:
-            got, S.nse_pause = {}, time.time() + 120       # be polite, try again in 2 minutes
-            S.note = f"NSE's live server did not answer ({type(e).__name__}). Showing the last prices received; retrying every 2 minutes."
-        if got:
-            S.quotes.update(got)
-            S.feed_time = max(f'{q["date"]} {q["time"]}' for q in got.values())
-            # a sudden drop at today's open can be a split or bonus: ask NSE before calling it a breakdown
-            today = now().strftime("%Y-%m-%d")
-            odd = [s for s, q in got.items() if q["o"] and q["date"] == today and s not in S.ex_today
-                   and float(q["o"]) / S.hist[s]["Close"].iloc[-1] < 0.955 and S.acts.get(s, {}).get("live") != today]
-            if odd:
-                fetch_actions(odd[:20])
-                for s in odd[:20]:
-                    if S.acts.get(s, {}).get("checked") == today:
-                        S.acts[s]["live"] = today
-                    adjust(s)
-        S.quotes_at = time.time()
-        S.version += 1
-    finally:
-        S.lock.release()
+@st.cache_resource(show_spinner=False)
+def market(version):
+    return Market()
+
+
+S = market(APP_VERSION)
+S.seen = time.time()
+S.start()
 
 
 def with_live(sym):
@@ -951,9 +1103,6 @@ def signals(o):
 
 
 def scan(symbols):
-    key = (S.version, tuple(symbols))
-    if S.scan_key == key:
-        return S.scan
     rows = []
     for s in symbols:
         df, last, pct = with_live(s)
@@ -969,7 +1118,6 @@ def scan(symbols):
                          trend=[round(float(x), 2) for x in o["Close"].tail(60)], bad=bad))
     out = pd.DataFrame(rows, columns=["symbol", "last", "pct", "bull", "bear", "volx", "bull_score",
                                       "bear_score", "vs50", "trend", "bad"])
-    S.scan_key, S.scan = key, out
     return out
 
 
@@ -987,7 +1135,7 @@ CHART_HTML = """
 </div>"""
 
 CHART_CSS = """
-.wrap{display:flex;gap:8px;height:max(620px,calc(100vh - 175px));outline:none;color:#131722;background:#fff;
+.wrap{display:flex;gap:8px;height:max(620px,calc(100vh - 118px));outline:none;color:#131722;background:#fff;
   font:12px -apple-system,BlinkMacSystemFont,"Trebuchet MS",Roboto,Ubuntu,sans-serif}
 .main{position:relative;flex:1;min-width:0;border:1px solid #e0e3eb;border-radius:6px;display:flex;flex-direction:column;overflow:hidden}
 .chart{flex:1;min-height:0}
@@ -1002,9 +1150,9 @@ CHART_CSS = """
 .prop button{border:0;cursor:pointer;padding:0;background:none;border-radius:4px}.prop .sw{width:18px;height:18px;border:2px solid #fff}.prop .sw.on{outline:2px solid #2962ff}
 .prop .wd{width:24px;height:22px;display:flex;align-items:center;justify-content:center}.prop .wd i{width:15px;background:#131722}.prop .wd.on{background:#e3ebff}.prop .del{width:22px;height:22px;padding:2px;color:#d92b3a}
 .ask{position:absolute;z-index:9;width:180px;border:1px solid #2962ff;border-radius:4px;padding:4px 6px;font:14px sans-serif;outline:none;background:#fff;color:#131722}
-.leg{position:absolute;left:10px;z-index:5;pointer-events:none;line-height:18px;max-width:75%}
-.leg b{font-size:14px;font-weight:600}.leg span{margin-right:9px;white-space:nowrap}
-.leg div{background:rgba(255,255,255,.72);width:fit-content;padding:0 3px;border-radius:3px}
+.leg{position:absolute;left:10px;z-index:5;pointer-events:none;line-height:18px;max-width:96%}
+.leg b{font-size:14px;font-weight:500;margin-right:10px}.leg .t{white-space:nowrap}.leg span{margin-right:9px;white-space:nowrap}
+.leg div{background:rgba(255,255,255,.6);width:fit-content;padding:0 3px;border-radius:3px}
 .foot{display:flex;gap:2px;align-items:center;border-top:1px solid #e0e3eb;padding:3px 8px}
 .foot button{border:0;background:none;padding:4px 9px;border-radius:4px;cursor:pointer;font:inherit;color:#131722}
 .foot button:hover{background:#f0f3fa}.foot button.on{background:#e3ebff;color:#2962ff}.foot i{margin-left:auto;font-style:normal;color:#6a6d78}
@@ -1020,6 +1168,7 @@ CHART_CSS = """
 """
 
 CHART_JS = r"""
+const dt=n=>{n=String(n);return n.slice(0,4)+"-"+n.slice(4,6)+"-"+n.slice(6)};
 const URLS=["https://cdn.jsdelivr.net/npm/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.mjs",
             "https://unpkg.com/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.mjs"];
 let libP;
@@ -1116,7 +1265,8 @@ class Draw{
   }
   destroy(){if(!this.mv)return;removeEventListener("pointermove",this.mv);removeEventListener("pointerup",this.up);removeEventListener("pointercancel",this.up);}
   get sym(){return this.app.shown} get list(){return this.all[this.sym]||=[]}
-  load(sym,items){if(!(sym in this.all))this.all[sym]=items||[];this.sel=null;this.cancel();this.ui();this.redraw();}
+  late(x){if(x.drawings&&this.wait===x.symbol){this.wait=null;const mine=this.all[x.symbol]||[],ids=new Set(mine.map(d=>d.id));this.all[x.symbol]=[...x.drawings.filter(d=>!ids.has(d.id)),...mine];if(mine.length)this.save();this.ui();this.redraw();}}
+  load(sym,items){this.wait=items?null:sym;if(!(sym in this.all))this.all[sym]=items||[];this.sel=null;this.cancel();this.ui();this.redraw();}
   redraw(){for(const r of this.prims)r?.();}
   // -- positions: a point is {t: date of a candle, o: candles to the right of it, p: price} --
   idx(t){
@@ -1242,7 +1392,7 @@ class Draw{
   // -- changes, undo, saving --
   get h(){return this.hist[this.sym]||={u:[],r:[]}}
   commit(before){this.h.u.push(before);if(this.h.u.length>60)this.h.u.shift();this.h.r=[];this.save();}
-  save(){this.dirty[this.sym]=this.list;this.ui();this.redraw();clearTimeout(this.t);this.t=setTimeout(()=>this.push(),300);}
+  save(){if(this.wait!==this.sym)this.dirty[this.sym]=this.list;this.ui();this.redraw();clearTimeout(this.t);this.t=setTimeout(()=>this.push(),300);}
   push(){clearTimeout(this.t);if(!Object.keys(this.dirty).length)return;this.seq++;this.app.sendState("draw",{cid:this.cid,seq:this.seq,changes:JSON.parse(JSON.stringify(this.dirty))});}
   ack(a){if(a&&a[0]===this.cid&&a[1]===this.seq)this.dirty={};}
   step(from,to){if(!from.length)return;to.push(JSON.stringify(this.list));this.all[this.sym]=JSON.parse(from.pop());this.sel=null;this.save();}
@@ -1286,7 +1436,7 @@ class App{
     };
     document.addEventListener("keydown",this.onKey);
     const f=this.$(".foot");
-    for(const[n,b]of[["1M",21],["3M",63],["6M",126],["1Y",250],["All",1e5]]){const x=document.createElement("button");x.textContent=n;
+    for(const[n,b]of[["1M",21],["3M",63],["6M",126],["1Y",250],["5Y",1240],["All",1e5]]){const x=document.createElement("button");x.textContent=n;
       x.onclick=()=>{this.range=b;this.zoom();};x.dataset.b=b;f.append(x);}
     const vp=document.createElement("button");vp.textContent="Volume profile";vp.className="on";
     vp.onclick=()=>{this.showVP=!this.showVP;vp.classList.toggle("on",this.showVP);this.rev++;this.candle?.applyOptions({});};f.append(vp);
@@ -1294,9 +1444,9 @@ class App{
   }
   async build(){
     const L=this.L=await lib();const el=this.$(".chart");
-    const ch=this.chart=L.createChart(el,{autoSize:true,layout:{background:{color:"#fff"},textColor:"#131722",fontSize:11,panes:{separatorColor:"#e0e3eb"}},
+    const ch=this.chart=L.createChart(el,{autoSize:true,layout:{attributionLogo:false,background:{color:"#fff"},textColor:"#131722",fontSize:11,panes:{separatorColor:"#e0e3eb"}},
       grid:{vertLines:{color:"#f0f3fa"},horzLines:{color:"#f0f3fa"}},crosshair:{mode:0},rightPriceScale:{borderColor:"#e0e3eb",minimumWidth:74},
-      timeScale:{borderColor:"#e0e3eb",rightOffset:6},localization:{locale:"en-IN"}});
+      timeScale:{borderColor:"#e0e3eb",rightOffset:6,minBarSpacing:.15},localization:{locale:"en-IN"}});
     const line=(color,pane,o={})=>ch.addSeries(L.LineSeries,{color,priceFormat:{type:"price",precision:1,minMove:.1},lineWidth:2,priceLineVisible:false,crosshairMarkerVisible:false,...o},pane);
     this.vol=ch.addSeries(L.HistogramSeries,{priceScaleId:"v",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"volume"}},0);
     this.vma=line("#131722",0,{priceScaleId:"v",lineWidth:1,lastValueVisible:false});
@@ -1317,14 +1467,30 @@ class App{
     ch.subscribeCrosshairMove(e=>{const i=e.logical;this.legend(i!=null&&i>=0&&i<this.bars.length&&e.point?Math.round(i):this.bars.length-1);});
     this.ro=new ResizeObserver(()=>requestAnimationFrame(()=>this.place()));this.ro.observe(el);
   }
+  // Prices arrive as plain columns; the averages and stochastic are worked out here
+  expand(x,D){
+    const n=x.d.length,mean=(a,w)=>{const r=Array(n).fill(null);let t=0,k=0;for(let i=0;i<n;i++){const v=a[i];if(v==null){t=0;k=0;continue;}t+=v;k++;if(k>w){t-=a[i-w];k=w;}if(k===w)r[i]=t/w;}return r;};
+    const[L,ks,ds]=D.stoch,raw=Array(n).fill(null);
+    for(let i=L-1;i<n;i++){let h=-1/0,l=1/0;for(let j=i-L+1;j<=i;j++){if(x.h[j]>h)h=x.h[j];if(x.l[j]<l)l=x.l[j];}raw[i]=h>l?100*(x.c[i]-l)/(h-l):50;}
+    const k=mean(raw,ks),d=mean(k,ds),[s1,s2,s3]=D.sma.map(w=>mean(x.c,w)),vm=mean(x.v,20);
+    return x.d.map((t,i)=>[dt(t),x.o[i],x.h[i],x.l[i],x.c[i],x.v[i],vm[i],s1[i],s2[i],s3[i],k[i],d[i],x.x[i]]);
+  }
   async update(data){
-    this.data=data;this.draw.ack(data.ack);
-    if(this.want&&data.symbol!==this.want&&Date.now()-this.wantAt<8000){this.rail();return;}  // an older reply arrived late
-    this.want=null;this.sel=data.symbol;this.rail();
+    this.data=data;this.draw.ack(data.ack);this.store||=new Map();
+    for(const x of[data.stock,...data.next]){const old=this.store.get(x.symbol);if(!old||old.rev!==x.rev)this.store.set(x.symbol,x);else{old.drawings=x.drawings;old.name=x.name;}}
+    if(this.store.size>40)for(const k of this.store.keys()){if(this.store.size<=30)break;if(k!==data.stock.symbol&&k!==this.want)this.store.delete(k);}
+    this.info.textContent=data.status;
+    if(this.want&&data.stock.symbol!==this.want&&Date.now()-this.wantAt<15000){this.rail();return;}  // an older reply arrived late
+    this.want=null;this.sel=data.stock.symbol;this.rail();await this.show(this.store.get(this.sel));
+  }
+  async show(x){
+    this.target=x;
     try{await(this.ready||=this.build());}catch(e){this.ready=null;this.$(".l0").textContent="The chart library could not load. Check that cdn.jsdelivr.net is not blocked on your network.";return;}
-    if(this.dead||data!==this.data)return;
-    const fresh=this.shown!==data.symbol,B=this.bars=data.bars;this.rev++;
-    const S=j=>B.map(b=>b[j]==null?{time:b[0]}:{time:b[0],value:b[j]});
+    if(this.dead||this.target!==x)return;
+    const fresh=this.shown!==x.symbol;this.name=x.name;
+    if(!fresh&&this.rev0===x.rev){this.draw.late(x);return;}                     // nothing new
+    this.rev0=x.rev;const n0=this.bars.length,B=this.bars=(x.bars||=this.expand(x,this.data));this.rev++;
+    const S=j=>B.map(b=>b[j]==null?{time:b[0]}:{time:b[0],value:b[j]}),ts=this.chart.timeScale(),view=fresh?null:ts.getVisibleLogicalRange();
     this.candle.setData(B.map(b=>({time:b[0],open:b[1],high:b[2],low:b[3],close:b[4]})));
     this.vol.setData(B.map(b=>({time:b[0],value:b[5],color:b[4]>=b[1]?"rgba(8,153,129,.45)":"rgba(242,54,69,.42)"})));
     this.vma.setData(S(6));this.s1.setData(S(7));this.s2.setData(S(8));this.s3.setData(S(9));this.k.setData(S(10));this.d.setData(S(11));
@@ -1333,8 +1499,9 @@ class App{
       if(a<=0&&b>0)m.push({time:B[i][0],position:"belowBar",shape:"arrowUp",color:C.cu});
       if(a>=0&&b<0)m.push({time:B[i][0],position:"aboveBar",shape:"arrowDown",color:C.cd});}
     this.marks.setMarkers(m);
-    if(fresh){this.shown=data.symbol;this.draw.load(data.symbol,data.drawings);this.zoom();}
-    this.legend(B.length-1);this.place();this.info.textContent=data.status;
+    if(fresh){this.shown=x.symbol;this.draw.load(x.symbol,x.drawings);this.zoom();}
+    else{this.draw.late(x);if(view&&B.length-n0>1)ts.setVisibleLogicalRange({from:view.from+B.length-n0,to:view.to+B.length-n0});}  // older years were added: stay on the same dates
+    this.legend(B.length-1);this.place();
   }
   zoom(){const n=this.bars.length;if(!n)return;this.chart.timeScale().setVisibleLogicalRange({from:Math.max(-1,n-this.range),to:n+5});
     this.candle.priceScale().applyOptions({autoScale:true});
@@ -1342,10 +1509,11 @@ class App{
   place(){if(!this.chart)return;let y=6;this.chart.panes().forEach((p,i)=>{const e=this.$(".l"+i);if(e)e.style.top=y+"px";y+=p.getHeight()+1;});}
   legend(i){
     const b=this.bars[i];if(!b)return;const pr=i?this.bars[i-1][4]:b[1],ch=b[4]-pr,cl=ch>=0?"up":"dn",col=(c,t)=>`<span style="color:${c}">${t}</span>`;
-    const l=this.$(".l0");l.innerHTML=`<div><b></b></div><div>${["O","H","L","C"].map((n,j)=>`<span>${n} <span class="${cl}" style="margin:0">${nf(b[j+1])}</span></span>`).join("")}<span class="${cl}">${ch>=0?"+":""}${nf(ch)} (${(ch/pr*100).toFixed(2)}%)</span></div>`+
-      `<div>${col(C.s1,"SMA "+this.data.sma[0]+"  "+nf(b[7]))}${col("#0b8fa3","SMA "+this.data.sma[1]+"  "+nf(b[8]))}${col(C.s3,"SMA "+this.data.sma[2]+"  "+nf(b[9]))}</div><div><span>Vol ${vol(b[5])}</span><span>20d avg ${vol(b[6])}</span></div>`;
-    l.querySelector("b").textContent=this.data.name+" · 1D · "+b[0];
-    this.$(".l1").innerHTML=`<div><span>${this.data.stoch}</span>${col(C.k,nf(b[10],2))}${col("#c66300",nf(b[11],2))}</div>`;
+    const l=this.$(".l0"),[a1,a2,a3]=this.data.sma,last=i===this.bars.length-1;
+    l.innerHTML=`<div class="t"><b></b>${["O","H","L","C"].map((n,j)=>`<span>${n}<span class="${cl}" style="margin:0">${nf(b[j+1])}</span></span>`).join("")}<span class="${cl}">${ch>=0?"+":""}${nf(ch)} (${ch>=0?"+":""}${(ch/pr*100).toFixed(2)}%)</span>${last?"":`<span style="color:#6a6d78">${b[0]}</span>`}</div>`+
+      `<div>SMA ${a1} close &nbsp;${col(C.s1,nf(b[7]))}</div><div>SMA ${a2} close &nbsp;${col("#0b8fa3",nf(b[8]))}</div><div>Vol 20 &nbsp;${col(b[4]>=b[1]?"#07806c":"#d92b3a",vol(b[5]))}${col(C.s1,vol(b[6]))}</div><div>SMA ${a3} close &nbsp;${col(C.s3,nf(b[9]))}</div>`;
+    l.querySelector("b").textContent=this.name;
+    this.$(".l1").innerHTML=`<div>Stoch ${this.data.stoch.join(" ")} &nbsp;${col(C.k,nf(b[10],2))}${col("#c66300",nf(b[11],2))}</div>`;
     this.$(".l2").innerHTML=`<div><span>Combo Oscillator</span>${col(b[12]>=0?"#16873a":C.cd,nf(b[12],2))}</div>`;
   }
   rail(){
@@ -1360,7 +1528,7 @@ class App{
   mark(scroll){for(const d of this.$(".rows").children){const on=d.dataset.s===(this.want||this.sel);if(on&&(scroll||!d.classList.contains("on"))){
       const b=this.$(".rows"),t=d.offsetTop-b.offsetTop;if(t<b.scrollTop||t>b.scrollTop+b.clientHeight-30)b.scrollTop=t-b.clientHeight/2;}
       d.classList.toggle("on",on);}}
-  pick(s,wait){this.draw.cancel();this.draw.push();this.want=this.sel=s;this.wantAt=Date.now();this.mark();clearTimeout(this.t);this.t=setTimeout(()=>{this.wantAt=Date.now();this.send("pick",s);},wait);}
+  pick(s,wait){this.draw.cancel();this.draw.push();const ready=this.store?.get(s);this.want=this.sel=s;this.wantAt=Date.now();this.mark();clearTimeout(this.t);this.t=setTimeout(()=>{this.wantAt=Date.now();this.send("pick",s);},wait);if(ready)this.show(ready);}
   destroy(){this.dead=true;this.draw.destroy();document.removeEventListener("keydown",this.onKey);clearTimeout(this.t);this.ro?.disconnect();this.chart?.remove();}
 }
 const apps=new WeakMap();
@@ -1375,36 +1543,31 @@ export default function(component){
 chart = st.components.v2.component("watchlist_chart", html=CHART_HTML, css=CHART_CSS, js=CHART_JS)
 
 
-def chart_data(sym, name, rail, status):
-    saved = D.get(sym)
-    df, _, _ = with_live(sym)
-    o = indicators(df).tail(CHART_BARS)
-    cols = OHLCV + ["vma", "s1", "s2", "s3", "k", "d", "combo"]
-    vals = o[cols].astype(float).round(2).to_numpy()
-    bars = [[t.strftime("%Y-%m-%d")] + [None if x != x else x for x in row] for t, row in zip(o.index, vals.tolist())]
-    return dict(symbol=sym, name=name, bars=bars, rail=rail, status=status, sma=[SMA_FAST, SMA_MID, SMA_SLOW],
-                drawings=saved, ack=st.session_state.get("draw_ack"), fib=FIB_LEVELS,
-                stoch=f"Stoch {STOCH_LEN} {STOCH_K_SMOOTH} {STOCH_D_SMOOTH}")
+def stock_data(sym, name):
+    """Everything the chart needs for one stock. Kept until its prices change."""
+    df, q = S.hist.get(sym), S.quotes.get(sym) or {}
+    rev = f"{id(df)}-{q.get('c')}-{q.get('v')}-{q.get('date')}"
+    kept = CHART_CACHE.get(sym)
+    if kept is None or kept["rev"] != rev:
+        o = indicators(with_live(sym)[0])
+        kept = dict(symbol=sym, rev=rev, d=[int(x) for x in o.index.strftime("%Y%m%d")], v=[int(x) for x in o["Volume"]],
+                    x=[None if x != x else round(x, 2) for x in o["combo"].tolist()],
+                    **{c[0].lower(): o[c].round(2).tolist() for c in UNITS})
+        if len(CHART_CACHE) > 60:
+            CHART_CACHE.clear()
+        CHART_CACHE[sym] = kept
+    return kept | {"name": name, "drawings": D.get(sym)}
+
+
+@st.cache_resource(show_spinner=False)
+def chart_cache(version):
+    return {}
+
+
+CHART_CACHE = chart_cache(APP_VERSION)
 
 
 # ═════════════════════════════ PAGES ═════════════════════════════
-@st.cache_data(ttl=43200, show_spinner=False)
-def nse_symbol_list():
-    """Every stock on NSE with its company name, for the search box."""
-    r = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", timeout=15,
-                     headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
-    t = pd.read_csv(io.StringIO(r.text))
-    return dict(zip(t["SYMBOL"].str.strip(), t["NAME OF COMPANY"].str.strip()))
-
-
-def all_names():
-    try:
-        return nse_symbol_list()
-    except Exception:
-        return {}
-
-
 def go(page, sym=None):
     st.session_state.page = page
     if sym:
@@ -1413,9 +1576,19 @@ def go(page, sym=None):
 
 def status_line():
     if not S.quotes:
-        return "Showing past candles only"
+        return "Live prices are on their way" if S.hist else "Loading"
     t = S.feed_time[11:16] if S.feed_time[:10] == now().strftime("%Y-%m-%d") else S.feed_time
     return f"NSE prices as of {t}"
+
+
+NO_SCAN = pd.DataFrame({c: pd.Series(dtype=float) for c in ["symbol", "last", "pct", "bull", "bear", "volx", "bull_score", "bear_score",
+                                                             "vs50", "trend", "bad"]})
+
+
+def loading_bar():
+    """Progress of the background download, only while there is something to wait for."""
+    if S.progress and (not S.hist or S.progress[1].startswith(("Charts are ready", "Adding"))):
+        st.progress(min(1.0, S.progress[0]), S.progress[1])
 
 
 def look_list(sc, side, min_score=3):
@@ -1442,9 +1615,7 @@ def page_charts(wl, names):
     c2.selectbox("Find", opts, index=None, key="find", on_change=searched, accept_new_options=True,
                  placeholder="Open any NSE stock", label_visibility="collapsed")
 
-    ensure_history([st.session_state.sym])
-    refresh_quotes(symbols + ([st.session_state.sym] if st.session_state.sym not in symbols else []))
-    sc = scan(symbols)
+    sc = S.scan if S.scan is not None else NO_SCAN
     view = {"Look at": lambda: look_list(sc, "bull"), "Warnings": lambda: look_list(sc, "bear")}.get(show, lambda: sc)()
     rail = [[r.symbol, round(r.last, 2), round(r.pct, 2),
              "u" if r.bull_score >= 3 and r.bull_score >= r.bear_score else "d" if r.bear_score >= 3 else "",
@@ -1475,12 +1646,21 @@ def page_charts(wl, names):
                 st.markdown(" ".join(bits) or ":gray[No fresh signals]")
 
     if sym not in S.hist:
-        st.warning(f"NSE has no price data for {sym}. Check the symbol, or it may trade only on BSE." if S.hist and not S.hist_note
-                   else "NSE's servers are not answering right now. The app will try again in 15 minutes.")
+        S.want(sym)
+        if S.failed.get(sym, 0) > time.time():
+            st.warning(f"NSE has no price data for {sym}. Check the symbol, or it may trade only on BSE.")
+        elif S.hist:
+            st.info(f"Loading {sym} from NSE")
         return
     if not rail:
         st.caption("Nothing in this list right now. Switch to All.")
-    picked = chart(key="chart", data=chart_data(sym, f"{name} ({sym})", rail, status_line()),
+    label = dict(zip(symbols, wl["company_name"]))
+    order = [r[0] for r in rail]
+    after = order[order.index(sym) + 1:][:1] if sym in order else order[:1]
+    data = dict(stock=stock_data(sym, f"{name} · 1D · NSE"), rail=rail, status=status_line(), sma=[SMA_FAST, SMA_MID, SMA_SLOW],
+                stoch=[STOCH_LEN, STOCH_K_SMOOTH, STOCH_D_SMOOTH], fib=FIB_LEVELS, ack=st.session_state.get("draw_ack"),
+                next=[stock_data(s, f"{label.get(s, s)} · 1D · NSE") for s in after if s in S.hist])
+    picked = chart(key="chart", data=data,
                    on_pick_change=lambda: None, on_draw_change=drew)
     if picked.pick and picked.pick != sym:
         st.session_state.sym = picked.pick
@@ -1488,9 +1668,9 @@ def page_charts(wl, names):
 
 
 def page_look(wl):
-    symbols = wl["nse_symbol"].tolist()
-    refresh_quotes(symbols)
-    sc = scan(symbols).merge(wl[["nse_symbol", "company_name", "list"]], left_on="symbol", right_on="nse_symbol")
+    if S.scan is None:
+        return
+    sc = S.scan.merge(wl[["nse_symbol", "company_name", "list"]], left_on="symbol", right_on="nse_symbol")
     c1, c2, c3 = st.columns([3, 5, 2], vertical_alignment="bottom")
     side = c1.segmented_control("Side", ["Bullish", "Warnings"], default="Bullish", required=True,
                                 label_visibility="collapsed", key="side")
@@ -1549,10 +1729,17 @@ def page_watchlist(wl, names, problem):
             if sym in symbols:
                 st.info(f"{sym} is already in your watchlist.")
             else:
-                with st.spinner(f"Checking {sym}"):
-                    ensure_history([sym])
-                if sym not in S.hist:
-                    st.error(f"NSE has no price data for {sym}. Check the symbol, or it may trade only on BSE.")
+                known = sym in S.hist or sym in names
+                if not known:
+                    with st.spinner(f"Checking {sym} with NSE"):
+                        try:
+                            known = bool(NSE("live").call("cm_get_stock_quote", symbol=sym).get("stock"))
+                        except LookupError:
+                            pass
+                        except Exception:
+                            known = True                 # NSE is busy: add it, it will load later
+                if not known:
+                    st.error(f"NSE does not have a stock with the symbol {sym}.")
                 else:
                     err = add_stock(sym, names.get(sym, sym), which)
                     if err:
@@ -1575,26 +1762,18 @@ def page_watchlist(wl, names, problem):
     b.download_button("Download CSV", wl.to_csv(index=False).encode(), f"watchlist_{now():%Y-%m-%d}.csv", "text/csv",
                       width="stretch")
     st.dataframe(wl, hide_index=True, height=420)
-    missing = [s for s in symbols if s not in S.hist]
+    missing = [s for s in symbols if s not in S.hist] if S.ready and not S.wanted else []
     bad = [s for s in symbols if scale_problem(s)]
     if missing:
         st.caption(f"Not found on NSE (check the symbol, or it may trade only on BSE): {', '.join(missing)}")
     if bad:
         st.caption(f"Past prices do not match NSE's previous close (often a split today), left out of signals: {', '.join(bad)}")
+    st.caption("Charts are drawn with [Lightweight Charts](https://github.com/tradingview/lightweight-charts), © [TradingView, Inc.](https://www.tradingview.com/), Apache 2.0.")
 
 
 # ═════════════════════════════ APP ═════════════════════════════
-st.markdown("<style>.block-container{padding:2.6rem 1.2rem .5rem;max-width:100%}</style>", unsafe_allow_html=True)
-
-watch, wl_problem = load_watchlist()
-company = all_names()
-
-if any(s not in S.hist and time.time() - S.failed.get(s, 0) > 900 for s in watch["nse_symbol"]) or S.day != now().date():
-    if not S.raw and not S.loaded:
-        st.caption("The very first start downloads two years of NSE's daily files and can take several minutes. After that it opens from the saved copy.")
-    bar = st.progress(0.0, "Loading past candles")
-    ensure_history(watch["nse_symbol"].tolist(), lambda f, t: bar.progress(f, t))
-    bar.empty()
+st.markdown("<style>.block-container{padding:.7rem 1rem .3rem;max-width:100%}[data-testid=stHeader]{display:none}"
+            "[data-testid=stVerticalBlock]{gap:.6rem}</style>", unsafe_allow_html=True)
 
 if "jump" in st.session_state:                     # a row was clicked on the Look at page
     go("Charts", st.session_state.pop("jump"))
@@ -1602,19 +1781,25 @@ if "jump" in st.session_state:                     # a row was clicked on the Lo
 
 PAGES = ["Look at today", "Charts", "Watchlist"]
 st.session_state.setdefault("page", PAGES[0])
-page = st.segmented_control("Page", PAGES, key="page",
-                            required=True, label_visibility="collapsed")
-every = REFRESH_SECONDS if market_open() else 300
+page = st.segmented_control("Page", PAGES, key="page", required=True, label_visibility="collapsed")
 
 
-@st.fragment(run_every=every)
+@st.fragment(run_every=2 if S.scan is None else 5)
 def body():
+    """Redraws every few seconds from whatever the background workers have ready."""
+    S.seen = time.time()
+    watch, had = S.watch, st.session_state.get("had_scan", S.scan is not None)
+    st.session_state.had_scan = S.scan is not None
+    if not had and S.scan is not None:
+        st.rerun(scope="app")                      # first prices are in: switch to the slower redraw
     if page == "Charts":
-        page_charts(watch, company)
+        page_charts(watch, S.names)
     elif page == "Watchlist":
-        page_watchlist(watch, company, wl_problem)
+        page_watchlist(watch, S.names, S.watch_note)
     else:
         page_look(watch)
+    if page != "Watchlist":
+        loading_bar()
     for note in (S.note, S.hist_note, D.error if page == "Charts" else ""):
         if note:
             st.caption(note)
