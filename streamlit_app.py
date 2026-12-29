@@ -1,25 +1,28 @@
 """
 Watchlist charts for NSE stocks.
 
-  Live prices   NSE's own public server (mcp.nseindia.in), 1-3 minutes behind the market
-  Past candles  Yahoo Finance (already adjusted for splits and bonuses), with the latest
-                closed day overwritten by NSE's official figures
+  All prices come from NSE.
+  Live prices   NSE's public data server (mcp.nseindia.in), 1-3 minutes behind the market
+  Past candles  NSE's official daily files (bhavcopy), adjusted here for splits and bonuses
+                using NSE's corporate-actions data. Kept in history.json.gz in the "app-data"
+                branch so the big download happens only once.
   Watchlist     watchlist.csv in this GitHub repo. The app reads it and writes it.
   Drawings      drawings.json in the "app-data" branch of the same repo, one entry per stock
 """
 import base64
+import gzip
 import io
 import json
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-import yfinance as yf
 
 # ───────────────────────────── SETTINGS YOU CAN CHANGE ─────────────────────────────
 SMA_FAST, SMA_MID, SMA_SLOW = 14, 50, 200
@@ -31,7 +34,7 @@ COMBO = dict(ema_fast=21, ema_slow=55,                         # your Combo Osci
              atr_len=14, smooth=3)
 
 REFRESH_SECONDS = 60       # NSE updates its feed once a minute, so faster gains nothing
-HISTORY = "3y"             # past candles to load
+HISTORY_DAYS = 760         # calendar days of past candles to keep (about 2 years)
 CHART_BARS = 520           # candles sent to the chart (about 2 years)
 FRESH = 3                  # a signal counts if it fired in the last 3 sessions
 PROFILE_BARS = 120         # sessions used for the volume-profile signal
@@ -110,10 +113,10 @@ def parse_watchlist(text):
     return df[df["nse_symbol"] != ""].drop_duplicates("nse_symbol").reset_index(drop=True)
 
 
-def _gh(method, path=None, **kw):
+def _gh(method, path=None, timeout=15, accept="application/vnd.github+json", **kw):
     r = requests.request(
-        method, f"https://api.github.com/repos/{GH_REPO}/{path or 'contents/' + GH_PATH}", timeout=15,
-        headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"}, **kw)
+        method, f"https://api.github.com/repos/{GH_REPO}/{path or 'contents/' + GH_PATH}", timeout=timeout,
+        headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": accept}, **kw)
     return r
 
 
@@ -184,6 +187,14 @@ def remove_stocks(symbols):
 DRAW_BRANCH, DRAW_FILE = "app-data", "drawings.json"
 
 
+def make_data_branch():
+    head = _gh("GET", f"git/ref/heads/{GH_BRANCH}")
+    head.raise_for_status()
+    r = _gh("POST", "git/refs", json={"ref": f"refs/heads/{DRAW_BRANCH}", "sha": head.json()["object"]["sha"]})
+    if r.status_code != 422:                     # 422 means the branch already exists
+        r.raise_for_status()
+
+
 class Drawings:
     """Everyone's drawings, one list per stock. Saves a few seconds after the last change, in the background."""
     def __init__(self):
@@ -252,10 +263,7 @@ class Drawings:
                             "content": base64.b64encode(text.encode()).decode()}
                     r = _gh("PUT", f"contents/{DRAW_FILE}", json=body | ({"sha": sha} if sha else {}))
                     if r.status_code == 404 and sha is None:             # first ever save: make the branch
-                        head = _gh("GET", f"git/ref/heads/{GH_BRANCH}")
-                        head.raise_for_status()
-                        _gh("POST", "git/refs", json={"ref": f"refs/heads/{DRAW_BRANCH}",
-                                                      "sha": head.json()["object"]["sha"]}).raise_for_status()
+                        make_data_branch()
                         continue
                     if r.status_code in (409, 422):
                         continue
@@ -371,55 +379,115 @@ class Store:
         self.lock = threading.RLock()
         self.live, self.eod = NSE("live"), NSE("eod")
         self.day = None
-        self.hist, self.ticker, self.failed = {}, {}, {}
-        self.quotes, self.quotes_at, self.feed, self.feed_time = {}, 0.0, "", ""
+        self.raw, self.acts, self.hist, self.failed = {}, {}, {}, {}
+        self.through, self.loaded, self.saved_through, self.saved_syms = None, False, None, set()
+        self.archive_off, self.acts_off, self.ex_today, self.hist_note = 0.0, 0.0, set(), ""
+        self.quotes, self.quotes_at, self.feed_time = {}, 0.0, ""
         self.nse_pause, self.note = 0.0, ""
         self.version, self.scan_key, self.scan = 0, None, None
 
 
 @st.cache_resource(show_spinner=False)
-def store():
+def market():
     return Store()
 
 
-S = store()
+S = market()
 
 
-# ═════════════════════════════ PAST CANDLES ═════════════════════════════
+# ═════════════════════════════ PAST CANDLES (NSE's daily files) ═════════════════════════════
+SERIES = ["EQ", "BE", "BZ", "SM", "ST", "SZ", "RR", "IV"]        # main board, trade-to-trade, SME, REIT, InvIT
+WEEKEND_SESSIONS = {date(2025, 2, 1), date(2026, 2, 1), date(2026, 11, 8)}   # Budget days and Diwali trading
+HIST_FILE = "history.json.gz"
+
+
+class Blocked(Exception):
+    """NSE's file server is not answering."""
+
+
 def tidy(df):
-    df = df[OHLCV].apply(pd.to_numeric, errors="coerce").dropna(subset=["Close"])
+    df = df[OHLCV].apply(pd.to_numeric, errors="coerce")
+    df = df[df["Close"] > 0]
     for c in ("Open", "High", "Low"):
-        df[c] = df[c].fillna(df["Close"])
+        df[c] = df[c].where(df[c] > 0, df["Close"])
     df["Volume"] = df["Volume"].fillna(0)
-    df.index = pd.DatetimeIndex(pd.to_datetime(df.index)).tz_localize(None).normalize()
-    return df[~df.index.duplicated(keep="last")].sort_index()
+    df.index = pd.DatetimeIndex(pd.to_datetime(df.index)).normalize()
+    return df[~df.index.duplicated(keep="last")].sort_index().astype(float)
 
 
-def yahoo_history(tickers):
-    out = {}
-    if not tickers:
-        return out
-    raw = yf.download(tickers, period=HISTORY, interval="1d", auto_adjust=False, group_by="ticker",
-                      progress=False, threads=8, timeout=20)
-    if raw is None or raw.empty:
-        return out
-    for t in tickers:
+def read_day(d):
+    """NSE's official end-of-day file for one date. None on a holiday."""
+    url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{d:%Y%m%d}_F_0000.csv.zip"
+    for attempt in range(3):
         try:
-            df = tidy(raw[t].copy())
-            if len(df):
-                out[t] = df
-        except KeyError:
-            pass
-    return out
+            r = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*",
+                                                       "Referer": "https://www.nseindia.com/all-reports"})
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            z = zipfile.ZipFile(io.BytesIO(r.content))
+            t = pd.read_csv(z.open(z.namelist()[0]), usecols=["ISIN", "TckrSymb", "SctySrs", "OpnPric", "HghPric",
+                                                              "LwPric", "ClsPric", "TtlTradgVol"])
+            t.columns = [c.strip() for c in t.columns]
+            for c in ("ISIN", "TckrSymb", "SctySrs"):
+                t[c] = t[c].astype(str).str.strip()
+            t = t[t["SctySrs"].isin(SERIES)]
+            t = t.assign(rank=t["SctySrs"].map(SERIES.index)).sort_values("rank").drop_duplicates("TckrSymb")
+            return t.assign(date=pd.Timestamp(d))
+        except Exception as e:
+            err = e
+            time.sleep(1 + 2 * attempt)
+    raise Blocked(f"{d}: {type(err).__name__}")
 
 
-def nse_history(sym):
-    """Official NSE candles, three months per call, adjusted for splits and bonuses."""
+def trading_days(first, last):
+    n = (last - first).days
+    days = [first + timedelta(days=i) for i in range(n + 1)]
+    return [d for d in days if d.weekday() < 5 or d in WEEKEND_SESSIONS]
+
+
+def from_files(symbols, first, last, say):
+    """Candles for many stocks at once: one small NSE file per day."""
+    days = trading_days(first, last)[::-1]
+    names, isins, parts = set(symbols), {}, []
+
+    def keep(t):
+        if t is None:
+            return
+        t = t[t["TckrSymb"].isin(names) | t["ISIN"].isin(isins)].copy()
+        # a stock that changed its symbol is followed back through its ISIN
+        t["sym"] = [a if a in names else isins[b] for a, b in zip(t["TckrSymb"], t["ISIN"])]
+        parts.append(t)
+
+    done = 0
+    for d in days:                               # newest file first: it tells us today's ISINs
+        t = read_day(d)
+        done += 1
+        if t is not None:
+            isins = {b: a for a, b in zip(t["TckrSymb"], t["ISIN"]) if a in names}
+            keep(t)
+            break
+    with ThreadPoolExecutor(4) as ex:
+        for t in ex.map(read_day, days[done:]):
+            keep(t)
+            done += 1
+            say(done / len(days), f"Reading NSE's daily files: {done} of {len(days)}")
+    if not parts:
+        return {}
+    a = pd.concat(parts).rename(columns={"OpnPric": "Open", "HghPric": "High", "LwPric": "Low", "ClsPric": "Close",
+                                         "TtlTradgVol": "Volume"})
+    a["own"] = a["sym"] == a["TckrSymb"]         # if both the old and new symbol appear, trust the current one
+    a = a.sort_values("own")
+    return {s: tidy(g.set_index("date")) for s, g in a.groupby("sym")}
+
+
+def from_server(sym, months=24):
+    """Candles for one stock from NSE's data server, three months per request."""
     rows, end = [], "today"
-    for _ in range(9):
+    for left in range(months, 0, -3):
         try:
-            d = S.eod.call("get_stock_history", symbol=sym, months=3, endDate=end)
-        except LookupError:                      # asked for dates before the stock listed
+            d = S.eod.call("get_stock_history", symbol=sym, months=min(3, left), endDate=end)
+        except LookupError:                      # not on NSE, or before it was listed
             break
         rows += d.get("data") or []
         end = d.get("next_end_date")
@@ -428,91 +496,229 @@ def nse_history(sym):
     if not rows:
         return None
     df = pd.DataFrame(rows).rename(columns=str.capitalize)
+    if "Series" in df:
+        df = df[df["Series"].fillna("EQ").isin(SERIES)]
     df = tidy(df.set_index("Date"))
-    acts = S.eod.call("get_corporate_actions", symbol=sym, fromDate="", toDate="").get("actions") or []
-    for a in acts:
-        f, ex = float(a.get("adjustmentFactor") or 1), pd.Timestamp(a["exDate"])
-        if f > 0 and f != 1 and df.index[0] < ex <= df.index[-1]:
+    return df[df.index < pd.Timestamp(now().date())]
+
+
+def fetch_actions(symbols, say=lambda f, t: None):
+    """NSE's list of splits and bonuses for each stock."""
+    errors = []
+
+    def one(s):
+        if len(errors) >= 3:
+            return s, None
+        try:
+            got = S.eod.call("get_corporate_actions", symbol=s, fromDate="", toDate="").get("actions") or []
+        except LookupError:
+            got = []
+        except Exception as e:
+            errors.append(e)
+            return s, None
+        return s, [[a["exDate"], float(a["adjustmentFactor"])] for a in got
+                   if a.get("exDate") and 0 < float(a.get("adjustmentFactor") or 1) != 1]
+
+    today = now().strftime("%Y-%m-%d")
+    with ThreadPoolExecutor(3) as ex:
+        for i, (s, a) in enumerate(ex.map(one, symbols), 1):
+            if a is not None:
+                S.acts[s] = {"checked": today, "list": a}
+            say(i / len(symbols), f"Checking splits and bonuses: {i} of {len(symbols)}")
+
+
+def needs_actions(s):
+    """Ask NSE about splits once per stock, then again only after a sudden drop at the open."""
+    if s not in S.acts:
+        return True
+    df = S.raw[s]
+    gap = df["Open"] / df["Close"].shift()
+    new = gap[(df.index >= pd.Timestamp(S.acts[s]["checked"])) & ((gap < 0.955) | (gap > 1.5))]
+    return len(new) > 0 and S.acts[s]["checked"] < now().strftime("%Y-%m-%d")
+
+
+def adjust(s):
+    df, today = S.raw[s].copy(), pd.Timestamp(now().date())
+    for ex, f in S.acts.get(s, {}).get("list", []):
+        ex = pd.Timestamp(ex)
+        if ex <= today:
             old = df.index < ex
             df.loc[old, ["Open", "High", "Low", "Close"]] *= f
             df.loc[old, "Volume"] /= f
-    return df
+            if ex == today:
+                S.ex_today.add(s)
+    S.hist[s] = df
 
 
-def patch_official_close(symbols):
-    """Overwrite / add the last closed session using NSE's end-of-day figures."""
-    for i in range(0, len(symbols), 50):
-        for q in S.eod.call("get_bulk_quote", symbols=symbols[i:i + 50]).get("quotes") or []:
-            df = S.hist.get(q["symbol"])
-            if df is None or not q.get("close"):
-                continue
-            d = pd.Timestamp(q["date"])
-            before = df[df.index < d]
-            if d < df.index[-1] or before.empty:
-                continue
-            # skip if the scale differs (a split that only one source has applied so far)
-            if q.get("prev_close") and abs(before["Close"].iloc[-1] / q["prev_close"] - 1) > 0.02:
-                continue
-            df.loc[d, OHLCV] = [float(q[k] or q["close"]) for k in ("open", "high", "low", "close")] + [float(q["volume"] or 0)]
+def pack(raw_, acts, through):
+    raw = {s: {"d": [int(x) for x in d.index.strftime("%Y%m%d")], "v": d["Volume"].astype("int64").tolist(),
+               **{c[0].lower(): d[c].round(2).tolist() for c in ("Open", "High", "Low", "Close")}} for s, d in raw_.items()}
+    return gzip.compress(json.dumps({"through": str(through), "acts": acts, "raw": raw}, separators=(",", ":")).encode(), mtime=0)
+
+
+def unpack(blob):
+    j = json.loads(gzip.decompress(blob))
+    for s, x in j["raw"].items():
+        S.raw[s] = pd.DataFrame({"Open": x["o"], "High": x["h"], "Low": x["l"], "Close": x["c"], "Volume": x["v"]}, dtype=float,
+                                index=pd.DatetimeIndex(pd.to_datetime([str(d) for d in x["d"]], format="%Y%m%d")))
+    S.acts, S.through = j["acts"], date.fromisoformat(j["through"])
+    S.saved_through, S.saved_syms = S.through, set(S.raw)
+
+
+def load_saved():
+    try:
+        if GH_ON:
+            r = _gh("GET", f"contents/{HIST_FILE}", params={"ref": DRAW_BRANCH}, accept="application/vnd.github.raw+json", timeout=40)
+            if r.status_code == 404:
+                return
+            r.raise_for_status()
+            unpack(r.content)
+        else:
+            with open(HIST_FILE, "rb") as f:
+                unpack(f.read())
+    except FileNotFoundError:
+        pass
+    except Exception:
+        S.raw, S.acts, S.through = {}, {}, None      # unreadable: it is simply rebuilt
+
+
+def save_history():
+    """Runs in the background."""
+    with S.lock:
+        raw, acts, through = dict(S.raw), dict(S.acts), S.through
+    syms = set(raw)
+    try:
+        blob = pack(raw, acts, through)
+        if GH_ON:
+            for _ in range(3):
+                r = _gh("GET", "contents", params={"ref": DRAW_BRANCH})
+                if r.status_code == 404:
+                    make_data_branch()
+                    continue
+                r.raise_for_status()
+                sha = next((x["sha"] for x in r.json() if x["name"] == HIST_FILE), None)
+                r = _gh("PUT", f"contents/{HIST_FILE}", timeout=90, json={
+                    "message": f"Price history to {through}", "branch": DRAW_BRANCH,
+                    "content": base64.b64encode(blob).decode()} | ({"sha": sha} if sha else {}))
+                if r.status_code in (409, 422):
+                    continue
+                r.raise_for_status()
+                break
+            else:
+                raise ConnectionError
+        else:
+            with open(HIST_FILE, "wb") as f:
+                f.write(blob)
+        S.saved_through, S.saved_syms = through, syms
+    except Exception as e:
+        S.hist_note = f"Price history could not be saved to GitHub ({type(e).__name__}), so the next restart will download it again."
 
 
 def ensure_history(symbols, progress=None):
-    """Load past candles for any symbol we do not have yet today."""
+    """Make sure past candles are loaded, up to the last closed session."""
+    say = progress or (lambda f, t: None)
+    say_ = lambda f, t: say(min(0.99, max(0.0, f)), t)
     with S.lock:
         today = now().date()
+        yesterday, start = today - timedelta(days=1), today - timedelta(days=HISTORY_DAYS)
         if S.day != today:
-            S.day, S.hist, S.failed = today, {}, {}
-            S.quotes_at = 0
-        need = [s for s in symbols if s not in S.hist and time.time() - S.failed.get(s, 0) > 900]
-        if not need:
-            return
-        for i in range(0, len(need), 40):
-            part = need[i:i + 40]
-            if progress:
-                progress(i / len(need), f"Loading past candles: {i} of {len(need)}")
+            S.day, S.failed, S.ex_today, S.quotes_at = today, {}, set(), 0
+            S.hist = {}
+        if not S.loaded:
+            say_(0, "Opening saved price history")
+            load_saved()
+            S.loaded = True
+        touched, note = set(), ""
+
+        # 1. bring stocks we already have up to date
+        if S.raw and S.through and S.through < yesterday and time.time() > S.archive_off:
+            have = list(S.raw)
             try:
-                got = yahoo_history([f"{s}.NS" for s in part])
-            except Exception:
-                got = {}
-            for s in part:
-                if f"{s}.NS" in got:
-                    S.hist[s], S.ticker[s] = got[f"{s}.NS"], f"{s}.NS"
-        # Newer listings and SME stocks that Yahoo lacks: ask NSE, then BSE's ticker on Yahoo
-        left, nse_errors = [s for s in need if s not in S.hist], 0
-        for k, s in enumerate(left):
-            if progress:
-                progress(min(0.99, 0.9 + 0.1 * k / len(left)), f"Asking NSE for {s}")
-            df = None
-            if nse_errors < 3:
+                got = from_files(have, S.through + timedelta(days=1), yesterday, say_)
+                for s, d in got.items():
+                    S.raw[s] = tidy(pd.concat([S.raw[s], d]))
+                S.through = yesterday
+                touched |= set(got)
+            except Blocked:
+                S.archive_off = time.time() + 1800
+                errors = 0
+                for i, s in enumerate(have):
+                    say_(i / len(have), f"Updating {i} of {len(have)} from NSE's data server")
+                    try:
+                        d = from_server(s, 3)
+                    except Exception:
+                        errors += 1
+                        if errors >= 3:
+                            break
+                        continue
+                    if d is not None:
+                        S.raw[s] = tidy(pd.concat([S.raw[s], d]))
+                        touched.add(s)
+                if errors < 3:
+                    S.through = yesterday
+                else:
+                    note = "NSE did not send the latest closed sessions. Older candles are shown; retrying in 30 minutes."
+
+        # 2. stocks we do not have yet
+        need = [s for s in symbols if s not in S.raw and time.time() - S.failed.get(s, 0) > 900]
+        got = {}
+        if len(need) > 15 and time.time() > S.archive_off:
+            try:
+                got = from_files(need, start, yesterday, say_)
+                S.through = S.through or yesterday
+                for s in need:
+                    if s not in got:
+                        S.failed[s] = time.time() + 80000      # not in NSE's files at all: do not ask again today
+            except Blocked:
+                S.archive_off = time.time() + 1800
+        errors = 0
+        todo = [s for s in need if s not in got and time.time() - S.failed.get(s, 0) > 900]
+        for i, s in enumerate(todo):
+            say_(i / len(todo), f"Loading {s} from NSE: {i + 1} of {len(todo)}")
+            d = None
+            if errors < 3:
                 try:
-                    df = nse_history(s)
+                    d = from_server(s)
                 except Exception:
-                    nse_errors += 1
-            if df is not None and len(df):
-                S.hist[s] = df
-        left = [s for s in left if s not in S.hist]
-        try:
-            got = yahoo_history([f"{s}.BO" for s in left])
-        except Exception:
-            got = {}
-        for s in left:
-            if f"{s}.BO" in got:
-                S.hist[s], S.ticker[s] = got[f"{s}.BO"], f"{s}.BO"
+                    errors += 1
+            if d is not None and len(d):
+                got[s] = d
             else:
                 S.failed[s] = time.time()
-        try:
-            patch_official_close([s for s in need if s in S.hist and not S.ticker.get(s, "").endswith(".BO")])
-        except Exception:
-            pass
-        S.quotes_at = 0
-        S.version += 1
+        if errors >= 3:
+            note = "NSE's servers stopped answering part-way. The missing stocks will be retried in 15 minutes."
+        if got:
+            S.raw |= got
+            S.through = S.through or yesterday
+            touched |= set(got)
+
+        # 3. splits and bonuses
+        for s in touched:
+            S.raw[s] = S.raw[s][S.raw[s].index >= pd.Timestamp(start)]
+        ask = [s for s in S.raw if (s in touched or s not in S.acts) and needs_actions(s)] if time.time() > S.acts_off else []
+        if ask:
+            fetch_actions(ask, say_)
+            if any(s not in S.acts for s in ask):
+                S.acts_off = time.time() + 900
+                note += " Some stocks could not be checked for splits and bonuses yet."
+        for s in list(S.raw):
+            if s in touched or s in ask or s not in S.hist:
+                adjust(s)
+        if touched or note:
+            S.hist_note = note.strip()
+        if touched or ask:
+            S.quotes_at = 0
+            S.version += 1
+            # saved weekly, or when stocks are added, to keep the repo small
+            if S.through and (set(S.raw) - S.saved_syms or not S.saved_through or (S.through - S.saved_through).days >= 7):
+                threading.Thread(target=save_history, daemon=True).start()
 
 
 # ═════════════════════════════ LIVE PRICES ═════════════════════════════
 def _nse_row(x):
     return dict(o=x.get("openPrice"), h=x.get("highPrice"), l=x.get("lowPrice"), c=x.get("lastTradedPrice"),
                 v=x.get("volume"), prev=x.get("preClosePrice"), date=str(x.get("latestTimestamp", ""))[:10],
-                time=str(x.get("latestTimestamp", ""))[11:16], src="NSE")
+                time=str(x.get("latestTimestamp", ""))[11:16])
 
 
 def nse_quotes(symbols):
@@ -551,23 +757,6 @@ def nse_quotes(symbols):
     return out
 
 
-def yahoo_quotes(symbols):
-    from yfinance.data import YfData
-    tick = {S.ticker.get(s, f"{s}.NS"): s for s in symbols}
-    out, names = {}, list(tick)
-    for i in range(0, len(names), 80):
-        j = YfData().get_raw_json("https://query1.finance.yahoo.com/v7/finance/quote",
-                                  params={"symbols": ",".join(names[i:i + 80]), "formatted": "false"})
-        for q in (j.get("quoteResponse") or {}).get("result") or []:
-            if q.get("regularMarketPrice") and q.get("symbol") in tick:
-                t = datetime.fromtimestamp(q.get("regularMarketTime") or 0, IST)
-                out[tick[q["symbol"]]] = dict(
-                    o=q.get("regularMarketOpen"), h=q.get("regularMarketDayHigh"), l=q.get("regularMarketDayLow"),
-                    c=q["regularMarketPrice"], v=q.get("regularMarketVolume"), prev=q.get("regularMarketPreviousClose"),
-                    date=t.strftime("%Y-%m-%d"), time=t.strftime("%H:%M"), src="Yahoo")
-    return out
-
-
 def refresh_quotes(symbols):
     age = time.time() - S.quotes_at
     limit = REFRESH_SECONDS - 5 if market_open() else 900
@@ -578,28 +767,28 @@ def refresh_quotes(symbols):
     try:
         if time.time() - S.quotes_at < limit and S.quotes and not set(symbols) - set(S.quotes) - set(S.hist):
             return
-        got, notes = {}, []
-        if time.time() > S.nse_pause:
-            try:
-                got = nse_quotes(symbols)
-            except Exception as e:
-                S.nse_pause = time.time() + 180       # be polite, try NSE again in 3 minutes
-                notes.append(f"NSE's server did not answer ({type(e).__name__}); using Yahoo and retrying shortly.")
-        else:
-            notes.append("NSE's server did not answer; using Yahoo and retrying shortly.")
-        rest = [s for s in symbols if s not in got]
-        if rest:
-            try:
-                got |= yahoo_quotes(rest)
-            except Exception as e:
-                if len(rest) > 20:
-                    notes.append(f"Yahoo prices failed too ({type(e).__name__}). Prices shown are the last ones received.")
+        if time.time() < S.nse_pause:
+            return
+        ask = [s for s in symbols if s in S.hist]
+        try:
+            got, S.note = nse_quotes(ask), ""
+        except Exception as e:
+            got, S.nse_pause = {}, time.time() + 120       # be polite, try again in 2 minutes
+            S.note = f"NSE's live server did not answer ({type(e).__name__}). Showing the last prices received; retrying every 2 minutes."
         if got:
             S.quotes.update(got)
-            srcs = [q["src"] for q in got.values()]
-            S.feed = "NSE" if srcs.count("NSE") >= len(srcs) / 2 else "Yahoo"
             S.feed_time = max(f'{q["date"]} {q["time"]}' for q in got.values())
-        S.quotes_at, S.note = time.time(), " ".join(notes)
+            # a sudden drop at today's open can be a split or bonus: ask NSE before calling it a breakdown
+            today = now().strftime("%Y-%m-%d")
+            odd = [s for s, q in got.items() if q["o"] and q["date"] == today and s not in S.ex_today
+                   and float(q["o"]) / S.hist[s]["Close"].iloc[-1] < 0.955 and S.acts.get(s, {}).get("live") != today]
+            if odd:
+                fetch_actions(odd[:20])
+                for s in odd[:20]:
+                    if S.acts.get(s, {}).get("checked") == today:
+                        S.acts[s]["live"] = today
+                    adjust(s)
+        S.quotes_at = time.time()
         S.version += 1
     finally:
         S.lock.release()
@@ -615,7 +804,10 @@ def with_live(sym):
         prev = float(df["Close"].iloc[-2]) if len(df) > 1 else last
         return df, last, (last / prev - 1) * 100
     c, d = float(q["c"]), pd.Timestamp(q["date"])
-    pct = (c / float(q["prev"]) - 1) * 100 if q.get("prev") else 0.0
+    base = q.get("prev")
+    if sym in S.ex_today:                        # split or bonus today: compare with the adjusted close
+        base = df["Close"][df.index < d].iloc[-1]
+    pct = (c / float(base) - 1) * 100 if base else 0.0
     if q["o"] and q["h"] and q["l"] and q["v"] and d >= df.index[-1] and d.weekday() < 5:
         bar = [float(q["o"]), max(float(q["h"]), c), min(float(q["l"]), c), c, float(q["v"])]
         tail = df.iloc[-1]
@@ -628,9 +820,9 @@ def with_live(sym):
 
 
 def scale_problem(sym):
-    """True when the past candles and NSE's previous close disagree (split not applied yet, wrong ticker)."""
+    """True when the past candles and NSE's previous close disagree (a split NSE has not listed yet)."""
     df, q = S.hist.get(sym), S.quotes.get(sym)
-    if df is None or not q or not q.get("prev") or not q["v"]:
+    if df is None or not q or not q.get("prev") or not q["v"] or sym in S.ex_today:
         return False
     past = df[df.index < pd.Timestamp(q["date"])]["Close"].tail(3)
     return len(past) > 0 and bool((abs(past / float(q["prev"]) - 1) > 0.12).all())
@@ -1223,7 +1415,7 @@ def status_line():
     if not S.quotes:
         return "Showing past candles only"
     t = S.feed_time[11:16] if S.feed_time[:10] == now().strftime("%Y-%m-%d") else S.feed_time
-    return f"{S.feed} prices as of {t}"
+    return f"NSE prices as of {t}"
 
 
 def look_list(sc, side, min_score=3):
@@ -1283,7 +1475,8 @@ def page_charts(wl, names):
                 st.markdown(" ".join(bits) or ":gray[No fresh signals]")
 
     if sym not in S.hist:
-        st.warning(f"No price data found for {sym}. Check the symbol as it appears on NSE.")
+        st.warning(f"NSE has no price data for {sym}. Check the symbol, or it may trade only on BSE." if S.hist and not S.hist_note
+                   else "NSE's servers are not answering right now. The app will try again in 15 minutes.")
         return
     if not rail:
         st.caption("Nothing in this list right now. Switch to All.")
@@ -1359,7 +1552,7 @@ def page_watchlist(wl, names, problem):
                 with st.spinner(f"Checking {sym}"):
                     ensure_history([sym])
                 if sym not in S.hist:
-                    st.error(f"No price data found for {sym}. Check the symbol as it appears on NSE.")
+                    st.error(f"NSE has no price data for {sym}. Check the symbol, or it may trade only on BSE.")
                 else:
                     err = add_stock(sym, names.get(sym, sym), which)
                     if err:
@@ -1385,7 +1578,7 @@ def page_watchlist(wl, names, problem):
     missing = [s for s in symbols if s not in S.hist]
     bad = [s for s in symbols if scale_problem(s)]
     if missing:
-        st.caption(f"No price data found for: {', '.join(missing)}")
+        st.caption(f"Not found on NSE (check the symbol, or it may trade only on BSE): {', '.join(missing)}")
     if bad:
         st.caption(f"Past prices do not match NSE's previous close (often a split today), left out of signals: {', '.join(bad)}")
 
@@ -1397,6 +1590,8 @@ watch, wl_problem = load_watchlist()
 company = all_names()
 
 if any(s not in S.hist and time.time() - S.failed.get(s, 0) > 900 for s in watch["nse_symbol"]) or S.day != now().date():
+    if not S.raw and not S.loaded:
+        st.caption("The very first start downloads two years of NSE's daily files and can take several minutes. After that it opens from the saved copy.")
     bar = st.progress(0.0, "Loading past candles")
     ensure_history(watch["nse_symbol"].tolist(), lambda f, t: bar.progress(f, t))
     bar.empty()
@@ -1420,7 +1615,7 @@ def body():
         page_watchlist(watch, company, wl_problem)
     else:
         page_look(watch)
-    for note in (S.note, D.error if page == "Charts" else ""):
+    for note in (S.note, S.hist_note, D.error if page == "Charts" else ""):
         if note:
             st.caption(note)
 
